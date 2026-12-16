@@ -1,6 +1,6 @@
 //! Sesión: al cerrar la ventana se guardan sus pestañas (carpeta, nombre y la orden que
 //! vuelve a abrir su agente en su conversación) en ~/.lucqa_sesion, y al abrirla vuelven.
-//! Igual en Windows y en macOS.
+//! Igual en Windows, macOS y Linux.
 
 use crate::status::Proc;
 use std::path::PathBuf;

@@ -1,4 +1,4 @@
-//! Estado de una pestaña a partir de su título, igual en Windows y en macOS: el símbolo con
+//! Estado de una pestaña a partir de su título, igual en Windows, macOS y Linux: el símbolo con
 //! el que los agentes (Claude Code, OpenCode…) empiezan el título y que animan mientras
 //! trabajan.
 

@@ -1,7 +1,9 @@
 //! lucqa-term: terminal ligera con ventana propia, sin crates.
 //!
 //! Windows: Win32 + GDI + ConPTY (`app.rs`). macOS: AppKit + CoreText por el runtime de
-//! Objective-C y un pty de Unix (`mac/`). El emulador (`vt.rs`) es el mismo en los dos.
+//! Objective-C y un pty de Unix (`mac/`). Linux: todavía no tiene backend gráfico; en la
+//! Fase 0 solo compila con el emulador (`vt.rs`) y el pty de Unix (`pty/unix.rs`) preparados
+//! para las siguientes fases. El emulador (`vt.rs`) es el mismo en las tres plataformas.
 //!
 //! Pestañas (Ctrl+Mayús+T), modo Quake (`--quake`: baja desde arriba con Win+º),
 //! Ctrl+clic en rutas y URLs, búsqueda en el historial (Ctrl+Mayús+F) y progreso en la
@@ -10,9 +12,32 @@
 
 #[path = "../../glyphs.rs"]
 mod glyphs;
+// En Linux los módulos compartidos se exponen mientras el backend de la Fase 1 los
+// consume; siguen compilándose y probándose en Linux. En Windows/macOS los usan
+// `app` y `mac` y permanecen privados.
+#[cfg(target_os = "linux")]
+pub mod links;
+#[cfg(not(target_os = "linux"))]
+mod links;
+#[cfg(target_os = "linux")]
+pub mod opts;
+#[cfg(not(target_os = "linux"))]
+mod opts;
+#[cfg(target_os = "linux")]
+pub mod pty;
+#[cfg(not(target_os = "linux"))]
 mod pty;
+#[cfg(target_os = "linux")]
+pub mod session;
+#[cfg(not(target_os = "linux"))]
 mod session;
+#[cfg(target_os = "linux")]
+pub mod status;
+#[cfg(not(target_os = "linux"))]
 mod status;
+#[cfg(target_os = "linux")]
+pub mod vt;
+#[cfg(not(target_os = "linux"))]
 mod vt;
 #[path = "../../width.rs"]
 mod width;
@@ -23,10 +48,8 @@ mod agents;
 mod app;
 #[cfg(windows)]
 mod gdip;
-mod links;
 #[cfg(windows)]
 mod menu;
-mod opts;
 #[path = "../../ssh.rs"]
 #[allow(dead_code)] // la terminal solo usa los servidores de config
 mod ssh;
@@ -38,9 +61,18 @@ mod win;
 #[cfg(target_os = "macos")]
 mod mac;
 
+#[cfg(windows)]
 fn main() {
-    #[cfg(windows)]
     app::main();
-    #[cfg(target_os = "macos")]
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
     mac::main();
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    eprintln!("lucqa-term: el backend gráfico para Linux aún no está implementado (Fase 0).");
+    std::process::exit(1);
 }

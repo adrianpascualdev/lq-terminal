@@ -3,7 +3,8 @@
 //! Se reconoce lo que hay bajo el ratón: `https://...`, `www....`, y rutas que existen,
 //! relativas a la carpeta de la shell (que esta avisa con OSC 9;9), con número de línea
 //! opcional: `src\main.rs:42:7` (rustc, grep -n...) o `Program.cs(42,7)` (MSVC, dotnet).
-//! Reconocerlos es igual en Windows y en macOS; abrirlos, propio de cada uno (`open`).
+//! Reconocerlos es igual en Windows, macOS y Linux; abrirlos, propio de cada uno (`open` o
+//! `xdg-open`).
 
 #[cfg(windows)]
 use crate::win::*;
@@ -194,26 +195,71 @@ pub fn open(link: &Link) {
 
 /// macOS: lo que `open` ejecutaría (programas, scripts, instaladores) no se lanza nunca
 /// con ⌘+clic: se muestra en el Finder. Igual con cualquier archivo con permiso de ejecución.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 const EXECUTABLE: &[&str] = &[
     "app", "command", "tool", "sh", "bash", "zsh", "fish", "csh", "pkg", "mpkg", "dmg", "terminal", "scpt",
     "scptd", "applescript", "workflow", "action", "jar", "py", "rb", "pl", "js", "webloc", "inetloc", "fileloc",
 ];
 
-/// `open` de macOS (o `xdg-open` en Linux) con estos argumentos, sin shell de por medio.
-#[cfg(not(windows))]
+/// Linux: extensiones que no conviene lanzar con `xdg-open` al hacer Ctrl+clic.
+#[cfg(target_os = "linux")]
+const EXECUTABLE: &[&str] = &[
+    "appimage", "run", "sh", "bash", "zsh", "fish", "desktop", "jar", "py", "rb", "pl", "bin",
+];
+
+/// `open` de macOS con estos argumentos, sin shell de por medio.
+#[cfg(target_os = "macos")]
 fn run_open(args: &[&str]) -> bool {
-    let tool = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    std::process::Command::new(tool).args(args).status().is_ok_and(|s| s.success())
+    std::process::Command::new("open").args(args).status().is_ok_and(|s| s.success())
 }
 
-#[cfg(not(windows))]
+/// `xdg-open` de Linux con estos argumentos, sin shell de por medio.
+#[cfg(target_os = "linux")]
+fn run_open(args: &[&str]) -> bool {
+    std::process::Command::new("xdg-open").args(args).status().is_ok_and(|s| s.success())
+}
+
+/// Muestra el archivo en el Finder de macOS sin abrirlo.
+#[cfg(target_os = "macos")]
+fn reveal(path: &Path) -> bool {
+    run_open(&["-R", &path.display().to_string()])
+}
+
+/// En Linux abre la carpeta que contiene el archivo, sin ejecutarlo.
+#[cfg(target_os = "linux")]
+fn reveal(path: &Path) -> bool {
+    let dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
+    run_open(&[&dir.display().to_string()])
+}
+
+#[cfg(target_os = "macos")]
+fn is_app_bundle(path: &Path) -> bool {
+    path.is_dir() && path.extension().is_some_and(|e| e == "app")
+}
+
+#[cfg(target_os = "linux")]
+fn is_app_bundle(_: &Path) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
 fn has_vscode() -> bool {
     let home = std::env::var("HOME").unwrap_or_default();
     ["/Applications/Visual Studio Code.app".to_string(), format!("{home}/Applications/Visual Studio Code.app")].iter().any(|p| Path::new(p).exists())
 }
 
-#[cfg(not(windows))]
+/// En Linux se considera instalado si hay un `code` ejecutable en el PATH.
+#[cfg(target_os = "linux")]
+fn has_vscode() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    std::env::split_paths(&path).any(|dir| {
+        let p = dir.join("code");
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn open(link: &Link) {
     use std::os::unix::fs::PermissionsExt;
     match link {
@@ -229,7 +275,7 @@ pub fn open(link: &Link) {
         }
         Link::Url(_) => {}
         // Un paquete .app es una carpeta, pero `open` lo ejecutaría: se muestra.
-        Link::File { path, .. } if path.is_dir() && path.extension().is_none_or(|e| e != "app") => {
+        Link::File { path, .. } if path.is_dir() && !is_app_bundle(path) => {
             run_open(&[&path.display().to_string()]);
         }
         Link::File { path, line, col } => {
@@ -237,7 +283,7 @@ pub fn open(link: &Link) {
             let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
             let runs = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
             if EXECUTABLE.contains(&ext.as_str()) || runs || path.is_dir() {
-                run_open(&["-R", &file]); // mostrarlo en el Finder, sin abrirlo
+                reveal(path);
                 return;
             }
             let (line, col) = (line.unwrap_or(1), col.unwrap_or(1));

@@ -69,6 +69,49 @@ impl Opt {
     }
 }
 
+#[cfg(windows)]
+const FONT_HINT: &str = "Las de ancho fijo instaladas (Automática: Cascadia Mono o Consolas). Se aplica al momento.";
+#[cfg(target_os = "macos")]
+const FONT_HINT: &str = "Las de ancho fijo instaladas (Automática: Menlo). Se aplica al momento.";
+#[cfg(target_os = "linux")]
+const FONT_HINT: &str = "Las de ancho fijo instaladas (Automática: la monoespaciada del sistema). Se aplica al momento.";
+
+#[cfg(windows)]
+const FONT_SIZE_HINT: &str = "Ctrl++ y Ctrl+- lo cambian solo hasta cerrar; Ctrl+0 vuelve a este.";
+#[cfg(target_os = "macos")]
+const FONT_SIZE_HINT: &str = "⌘+ y ⌘- lo cambian solo hasta cerrar; ⌘0 vuelve a este.";
+#[cfg(target_os = "linux")]
+const FONT_SIZE_HINT: &str = "Ctrl++ y Ctrl+- lo cambian solo hasta cerrar; Ctrl+0 vuelve a este.";
+
+#[cfg(windows)]
+const NOTIFY_HINT: &str = "Aviso de Windows si un agente de otra pestaña termina o te pide algo. Al pulsarlo, vas a esa pestaña.";
+#[cfg(target_os = "macos")]
+const NOTIFY_HINT: &str = "Aviso de macOS si un agente de otra pestaña termina o te pide algo. Al volver a lucqa-term, vas a esa pestaña.";
+#[cfg(target_os = "linux")]
+const NOTIFY_HINT: &str = "Aviso del escritorio si un agente de otra pestaña termina o te pide algo (pendiente del backend gráfico de Linux).";
+
+#[cfg(windows)]
+const OPTIONS_HEADER: &str = "# Opciones de lucqa-term: las cambia ▾ → Opciones (Ctrl+, en la terminal).\n";
+#[cfg(target_os = "macos")]
+const OPTIONS_HEADER: &str = "# Opciones de lucqa-term: las cambia ▾ → Opciones (⌘, en la terminal).\n";
+#[cfg(target_os = "linux")]
+const OPTIONS_HEADER: &str = "# Opciones de lucqa-term: las cambia ▾ → Opciones (Ctrl+, en la terminal).\n";
+
+#[cfg(windows)]
+fn quake_key_choices() -> Kind {
+    choices(&[("", "Win+º"), ("ctrl+º", "Ctrl+º"), ("ctrl+alt+t", "Ctrl+Alt+T"), ("win+f12", "Win+F12"), ("f12", "F12")])
+}
+
+#[cfg(target_os = "macos")]
+fn quake_key_choices() -> Kind {
+    choices(&[("", "Ctrl+º"), ("ctrl+alt+t", "Ctrl+⌥+T"), ("ctrl+space", "Ctrl+Espacio"), ("cmd+f12", "⌘+F12"), ("f12", "F12")])
+}
+
+#[cfg(target_os = "linux")]
+fn quake_key_choices() -> Kind {
+    choices(&[("", "Ctrl+º"), ("ctrl+alt+t", "Ctrl+Alt+T"), ("ctrl+space", "Ctrl+Espacio"), ("f12", "F12")])
+}
+
 /// Las opciones, en el orden del menú. `n_term`: cuántas son de la terminal (el resto, de la shell).
 pub fn all() -> (Vec<Opt>, usize) {
     let mut fonts = vec![("".to_string(), "Automática".to_string())];
@@ -81,21 +124,13 @@ pub fn all() -> (Vec<Opt>, usize) {
         Opt {
             key: "LUCQA_FONT",
             label: "Fuente",
-            hint: if cfg!(windows) {
-                "Las de ancho fijo instaladas (Automática: Cascadia Mono o Consolas). Se aplica al momento."
-            } else {
-                "Las de ancho fijo instaladas (Automática: Menlo). Se aplica al momento."
-            },
+            hint: FONT_HINT,
             kind: Kind::Choice(fonts),
         },
         Opt {
             key: "LUCQA_FONT_SIZE",
             label: "Tamaño de letra",
-            hint: if cfg!(windows) {
-                "Ctrl++ y Ctrl+- lo cambian solo hasta cerrar; Ctrl+0 vuelve a este."
-            } else {
-                "⌘+ y ⌘- lo cambian solo hasta cerrar; ⌘0 vuelve a este."
-            },
+            hint: FONT_SIZE_HINT,
             kind: Kind::Num { min: 6, max: 40, step: 1, def: FONT_PT, unit: " pt" },
         },
         Opt {
@@ -108,11 +143,7 @@ pub fn all() -> (Vec<Opt>, usize) {
             key: "LUCQA_QUAKE_KEY",
             label: "Atajo del modo Quake",
             hint: "Atajo global que baja y sube lucqa-term --quake.",
-            kind: if cfg!(windows) {
-                choices(&[("", "Win+º"), ("ctrl+º", "Ctrl+º"), ("ctrl+alt+t", "Ctrl+Alt+T"), ("win+f12", "Win+F12"), ("f12", "F12")])
-            } else {
-                choices(&[("", "Ctrl+º"), ("ctrl+alt+t", "Ctrl+⌥+T"), ("ctrl+space", "Ctrl+Espacio"), ("cmd+f12", "⌘+F12"), ("f12", "F12")])
-            },
+            kind: quake_key_choices(),
         },
         Opt {
             key: "LUCQA_PASSTHROUGH",
@@ -129,11 +160,7 @@ pub fn all() -> (Vec<Opt>, usize) {
         Opt {
             key: "LUCQA_AGENT_NOTIFY",
             label: "Avisar cuando un agente termina",
-            hint: if cfg!(windows) {
-                "Aviso de Windows si un agente de otra pestaña termina o te pide algo. Al pulsarlo, vas a esa pestaña."
-            } else {
-                "Aviso de macOS si un agente de otra pestaña termina o te pide algo. Al volver a lucqa-term, vas a esa pestaña."
-            },
+            hint: NOTIFY_HINT,
             kind: choices(&[("", "Sí"), ("0", "No")]),
         },
     ];
@@ -194,12 +221,7 @@ pub fn load() {
 /// El resto del archivo (comentarios, otras variables) se respeta.
 fn save(key: &str, value: &str) {
     let p = path();
-    let old = std::fs::read_to_string(&p).unwrap_or_else(|_| if cfg!(windows) {
-        "# Opciones de lucqa-term: las cambia ▾ → Opciones (Ctrl+, en la terminal).\n"
-    } else {
-        "# Opciones de lucqa-term: las cambia ▾ → Opciones (⌘, en la terminal).\n"
-    }
-    .into());
+    let old = std::fs::read_to_string(&p).unwrap_or_else(|_| OPTIONS_HEADER.into());
     let mut out = String::new();
     let mut done = false;
     for line in old.lines() {
@@ -331,4 +353,93 @@ pub fn mono_fonts() -> Vec<String> {
     out.sort_by_key(|f| f.to_lowercase());
     out.dedup();
     out
+}
+
+/// Linux: las familias instaladas que Pango marca como de ancho fijo (PangoCairo).
+#[cfg(target_os = "linux")]
+pub fn mono_fonts() -> Vec<String> {
+    use std::ffi::{c_char, c_int, c_void, CStr};
+    type FontMap = *mut c_void;
+    type FontFamily = *mut c_void;
+    #[link(name = "pangocairo-1.0")]
+    extern "C" {
+        fn pango_cairo_font_map_get_default() -> FontMap;
+    }
+    #[link(name = "pango-1.0")]
+    extern "C" {
+        fn pango_font_map_list_families(map: FontMap, families: *mut *mut FontFamily, n: *mut c_int);
+        fn pango_font_family_get_name(family: FontFamily) -> *const c_char;
+        fn pango_font_family_is_monospace(family: FontFamily) -> c_int;
+    }
+    #[link(name = "glib-2.0")]
+    extern "C" {
+        fn g_free(mem: *mut c_void);
+    }
+    let mut out = Vec::new();
+    unsafe {
+        let map = pango_cairo_font_map_get_default();
+        if map.is_null() {
+            return out;
+        }
+        let mut families: *mut FontFamily = std::ptr::null_mut();
+        let mut n: c_int = 0;
+        pango_font_map_list_families(map, &mut families, &mut n);
+        if !families.is_null() && n > 0 {
+            for i in 0..n as usize {
+                let family = *families.add(i);
+                if family.is_null() || pango_font_family_is_monospace(family) == 0 {
+                    continue;
+                }
+                let name = pango_font_family_get_name(family);
+                if name.is_null() {
+                    continue;
+                }
+                let name = CStr::from_ptr(name).to_string_lossy().into_owned();
+                if !name.is_empty() && !name.starts_with('.') {
+                    out.push(name);
+                }
+            }
+            g_free(families as *mut c_void);
+        }
+    }
+    out.sort_by_key(|f| f.to_lowercase());
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mono_fonts_linux_ordenadas() {
+        let fonts = mono_fonts();
+        assert!(!fonts.is_empty(), "Pango debería listar alguna familia monoespaciada instalada");
+        assert!(fonts.iter().all(|f| !f.trim().is_empty() && !f.starts_with('.')));
+        let mut sorted = fonts.clone();
+        sorted.sort_by_key(|f| f.to_lowercase());
+        sorted.dedup();
+        assert_eq!(fonts, sorted);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opciones_linux_sin_textos_de_macos() {
+        let (opts, _) = all();
+        let hint = |key: &str| opts.iter().find(|o| o.key == key).map(|o| o.hint).unwrap();
+        assert!(!hint("LUCQA_FONT").contains("Menlo"));
+        assert!(!hint("LUCQA_FONT").contains("macOS"));
+        assert!(!hint("LUCQA_FONT_SIZE").contains('⌘'));
+        assert!(!hint("LUCQA_AGENT_NOTIFY").contains("macOS"));
+        let quake = opts.iter().find(|o| o.key == "LUCQA_QUAKE_KEY").unwrap();
+        if let Kind::Choice(list) = &quake.kind {
+            assert!(list.iter().all(|(_, label)| !label.contains('⌘') && !label.contains('⌥')));
+        } else {
+            panic!("LUCQA_QUAKE_KEY debería ser una lista");
+        }
+        assert!(!OPTIONS_HEADER.contains('⌘'));
+        assert!(!FONT_HINT.contains("Menlo"));
+        assert!(!FONT_SIZE_HINT.contains('⌘'));
+    }
 }

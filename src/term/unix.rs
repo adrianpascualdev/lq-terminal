@@ -4,6 +4,7 @@
 
 use super::{out, Key, SysTime, INTERRUPTED};
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
@@ -100,7 +101,7 @@ extern "C" {
     fn tcgetattr(fd: i32, t: *mut c::Termios) -> i32;
     fn tcsetattr(fd: i32, when: i32, t: *const c::Termios) -> i32;
     fn ioctl(fd: i32, req: u64, ...) -> i32;
-    fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    fn read(fd: i32, buf: *mut c_void, n: usize) -> isize;
     fn poll(fds: *mut PollFd, n: c::Nfds, ms: i32) -> i32;
     fn signal(sig: i32, f: usize) -> usize;
     fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
@@ -199,7 +200,7 @@ fn byte(wait: i32) -> Option<u8> {
     }
     let mut b = 0u8;
     loop {
-        match unsafe { read(0, &mut b, 1) } {
+        match unsafe { read(0, (&mut b as *mut u8).cast::<c_void>(), 1) } {
             1 => return Some(b),
             // EINTR (llegó una señal, p. ej. Ctrl+C con ISIG): se reintenta.
             -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
@@ -420,5 +421,19 @@ pub fn local_time(ft: u64) -> SysTime {
         minute: tm.min as u16,
         second: tm.sec as u16,
         ms: ((ft / 10_000) % 1000) as u16,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_ffi_acepta_buffer_c_void() {
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::File::open("/dev/null").unwrap();
+        let mut buf = [0u8; 4];
+        let n = unsafe { read(f.as_raw_fd(), buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+        assert_eq!(n, 0);
     }
 }

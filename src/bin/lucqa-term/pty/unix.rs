@@ -1,7 +1,7 @@
 //! Unix: pseudoterminal con forkpty. La shell es líder de su propia sesión (setsid lo hace
 //! forkpty): al cerrarse el pty (salir de la app) el sistema le manda SIGHUP a ella y a lo suyo.
 
-use std::ffi::CString;
+use std::ffi::{c_void, CString};
 use std::io;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -26,9 +26,9 @@ extern "C" {
 }
 
 extern "C" {
-    fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    fn read(fd: i32, buf: *mut c_void, n: usize) -> isize;
     #[link_name = "write"]
-    fn write_fd(fd: i32, buf: *const u8, n: usize) -> isize;
+    fn write_fd(fd: i32, buf: *const c_void, n: usize) -> isize;
     fn close(fd: i32) -> i32;
     fn ioctl(fd: i32, req: u64, ...) -> i32;
     fn waitpid(pid: i32, status: *mut i32, opts: i32) -> i32;
@@ -84,7 +84,7 @@ impl Pty {
     pub fn write(&self, data: &[u8]) {
         let mut off = 0;
         while off < data.len() {
-            let n = unsafe { write_fd(self.fd, data[off..].as_ptr(), data.len() - off) };
+            let n = unsafe { write_fd(self.fd, data[off..].as_ptr().cast::<c_void>(), data.len() - off) };
             if n < 0 && io::Error::last_os_error().raw_os_error() == Some(EINTR) {
                 continue;
             }
@@ -98,7 +98,7 @@ impl Pty {
     /// Lee la salida de la shell; devuelve 0 cuando ya no hay nadie al otro lado (EIO).
     pub fn read(&self, buf: &mut [u8]) -> usize {
         loop {
-            let n = unsafe { read(self.fd, buf.as_mut_ptr(), buf.len()) };
+            let n = unsafe { read(self.fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
             if n < 0 && io::Error::last_os_error().raw_os_error() == Some(EINTR) {
                 continue;
             }
@@ -147,6 +147,7 @@ impl Drop for Pty {
 
 #[cfg(test)]
 mod tests {
+    use crate::pty::Pty;
     use super::*;
 
     /// La terminal de una pestaña no se hereda en lo que lancen las demás (FD_CLOEXEC).
