@@ -17,15 +17,17 @@ mantienen salvo revisión explícita.
 
 - **Decisión:** la interfaz gráfica Linux se construirá con GTK3, Cairo y Pango
   invocados por FFI, sin crates.
-- **Estado:** aprobada para la Fase 2 (interfaz gráfica). En Fase 0 solo se usa
-  PangoCairo para enumerar fuentes; en Fase 1 **no** se enlaza ni implementa
-  GTK3 ni ventana.
+- **Estado:** implementada en la Fase 2 en `src/bin/lucqa-term/linux/` con
+  GTK3, GDK, Cairo, Pango, GLib y GObject por FFI manual. En Fase 0 solo se usó
+  PangoCairo para enumerar fuentes; en Fase 1 no se enlazó GTK3.
 
 ## D-003 — Wayland nativo prioritario, con compatibilidad X11
 
 - **Decisión:** Wayland nativo (Hyprland) es el objetivo principal, manteniendo
   compatibilidad con X11.
-- **Estado:** se aplicará al backend gráfico de la Fase 2.
+- **Estado:** aplicado en la Fase 2: GDK elige el backend según `GDK_BACKEND`;
+  se verificó `GDK_BACKEND=wayland` (cliente Hyprland `xwayland: false`) y
+  `GDK_BACKEND=x11` sobre XWayland.
 
 ## D-004 — Linux x86_64 con glibc primero; ARM64 después
 
@@ -95,11 +97,11 @@ mantienen salvo revisión explícita.
 
 ## D-013 — Sin backend gráfico Linux simulado
 
-- **Decisión:** `lucqa-term` en Linux no presenta una ventana ni simula el
-  backend. Salvo el modo headless `--test`, `main` informa por stderr de que el
-  backend gráfico aún no existe y termina con código de error.
-- **Motivo:** no declarar implementado algo que no existe. La interfaz gráfica
-  pertenece a la Fase 2.
+- **Decisión histórica:** en Fases 0/1 `lucqa-term` en Linux no presentaba
+  ventana ni simulaba el backend; solo `--test` funcionaba headless.
+- **Actualización Fase 2:** la ejecución normal ya abre la ventana GTK3 real;
+  `--test` sigue siendo headless y no toca GTK. Si `gtk_init_check` falla se
+  muestra un error claro y se sale con código 1.
 
 ## D-014 — Documentación persistente de sesión
 
@@ -148,9 +150,8 @@ mantienen salvo revisión explícita.
   `teclas.txt salida.txt [orden...]` mantiene el formato de macOS/Windows y
   añade `codigo_salida`. Usa un hilo lector con `poll` y `stop` para no quedar
   bloqueado, timeouts en todas las esperas y limpieza acotada.
-- **Consecuencias:** funciona sin `DISPLAY` ni `WAYLAND_DISPLAY`; la ejecución
-  normal sigue informando de que el backend gráfico no existe. No se enlaza ni
-  implementa GTK3.
+- **Consecuencias:** funciona sin `DISPLAY` ni `WAYLAND_DISPLAY` y se conserva
+  en Fase 2; la ejecución normal sin `--test` abre la interfaz GTK3.
 
 ## D-019 — Sesiones atómicas y pruebas con fixtures aislados
 
@@ -165,3 +166,91 @@ mantienen salvo revisión explícita.
 - **Decisión:** la Fase 1 es el núcleo PTY/procesos/headless Linux y la Fase 2
   es la interfaz gráfica GTK3+Cairo+Pango. Se corrige el `ROADMAP.md` de la
   Fase 0, que había adelantado la GUI a la Fase 1.
+
+## D-021 — Backend gráfico Linux en `linux/` con FFI manual
+
+- **Decisión:** dividir el backend en `ffi.rs`, `fuentes.rs`, `dibujo.rs`,
+  `entrada.rs`, `sesion.rs`, `ventana.rs` y `mod.rs`. Enlazar directamente
+  `gtk-3`, `gdk-3`, `pangocairo-1.0`, `pango-1.0`, `cairo`, `gobject-2.0` y
+  `glib-2.0`; sin crates.
+- **Consecuencias:** `Cargo.toml`/`Cargo.lock` permanecen sin dependencias.
+  `ldd`/`readelf` del release muestran esas bibliotecas del sistema y sus
+  transitivas (GTK/Cairo/Pango/GLib/Wayland/X11); no aparece VTE/WebKit/Electron.
+
+## D-022 — Tipos opacos, RAII y callbacks sin pánicos hacia C
+
+- **Decisión:** todas las estructuras nativas son tipos opacos con punteros
+  comprobados; descripciones/layouts/métricas Pango y superficies Cairo tienen
+  `Drop`; `connect` encapsula la conversión a `GCallback`.
+- **Reentrada:** el estado está en `Box<RefCell<App>>`; cada callback usa
+  `try_borrow_mut` y `catch_unwind`. Los callbacks del `GtkIMContext` pueden
+  anidarse: dejan los datos en un buzón `thread_local` y se drenan al volver,
+  evitando alias `&mut App`.
+- **Ciclo de vida:** los timeouts y el watch de GLib se eliminan antes de
+  liberar objetos; el IME y el canal se liberan después de `gtk_main`. Ningún
+  callback pendiente puede tocar objetos destruidos.
+
+## D-023 — Hilo lector desacoplado de GTK con pipe de aviso
+
+- **Decisión:** el lector hace `poll` + `read_chunk`, actualiza `vt.rs`, escribe
+  las respuestas del VT y avisa con un byte no bloqueante en un pipe
+  (`Despertador`). El hilo principal atiende el pipe con `g_io_add_watch`; no se
+  llama a GTK desde el hilo lector.
+- **Cierre:** `Sesion::cerrar` es idempotente: termina la sesión, recoge el
+  código, marca stop y une el lector antes de soltar el último `Arc<Pty>`.
+  El cierre por salida natural de la shell y por ventana usan el mismo camino.
+
+## D-024 — Renderizado por celdas, runs ASCII verificados y rendimiento
+
+- **Decisión:** métricas fijas de celda con Pango; colores ANSI/256/truecolor y
+  atributos en Cairo; texto Unicode/CJK celda a celda con fallback Pango; runs
+  ASCII solo si el avance medido de 26 letras coincide con la rejilla (evita
+  desplazamiento de columnas); iconos PNG con Cairo stream y caché acotada.
+- **Rendimiento:** repintado por eventos; agrupación de avisos con timeout de
+  16 ms; diff de filas con `gtk_widget_queue_draw_area` (incluye cursor y
+  preedit); respeto del clip de Cairo; sin timer de parpadeo de cursor; salida
+  sincronizada (2026) con respaldo de 100 ms.
+- **Medición:** reposo 0 ticks/5 s; salida continua controlada 24–27,5 % de un
+  núcleo; máxima saturación ~128 % de un núcleo (medido, no se fijan objetivos
+  universales).
+
+## D-025 — Teclado con GtkIMContext y ratón por modos VT
+
+- **Decisión:** `GtkIMContext` multicontexto procesa teclas sin Ctrl/Alt para
+  teclas muertas/composición/internacionales; Ctrl/Alt y teclas especiales se
+  mapean de forma pura y probada (Ctrl+C/D/Z/L llegan al PTY). Preedit se
+  muestra y se comunica la ubicación del cursor.
+- **Ratón:** eventos GDK traducidos a SGR (1006) o formato clásico para modos
+  1000/1002/1003; rueda como botones 64/65 o flechas en pantalla alternativa,
+  o scrollback en pantalla normal. No se intercepta el teclado globalmente.
+- **Alcance:** selección/copiar/pegar/arrastrar quedan para Fase 3.
+
+## D-026 — Redimensionado, mínimos y escalado
+
+- **Decisión:** calcular columnas/filas desde el tamaño asignado con mínimos
+  20×5; solo llamar a `resize_result` cuando cambian las dimensiones para evitar
+  `SIGWINCH` repetidos.
+- **Escalado:** se confía en el escalado entero de GTK/Cairo; `GDK_SCALE=2` se
+  probó en X11/XWayland (20×24 celdas lógicas frente a 41×49). No se implementa
+  escalado fraccional propio; GTK3 en Wayland tiene la limitación conocida de
+  escalado fraccional y no se modifica Hyprland.
+
+## D-027 — Alcance acotado de Fase 2
+
+- **Decisión:** una sola pestaña/ventana por proceso; múltiples instancias
+  permitidas (procesos independientes). Sin pestañas múltiples, restauración
+  gráfica completa, panel de agentes, notificaciones, Quake ni atajos globales;
+  sin selección/portapapeles/drag-drop/enlaces (Fase 3).
+- **Limitaciones heredadas:** grafemas complejos/combinantes/ZWJ no soportados
+  por `vt.rs`; procesos con `setsid` no terminados por `Pty::terminate`;
+  comprobación de `start_time` sin `pidfd`.
+
+## D-028 — Pruebas sin ventana y verificación gráfica separada
+
+- **Decisión:** `cargo test` no abre ventana; las pruebas de render usan Cairo
+  offscreen y PangoCairo sin DISPLAY. La verificación gráfica real se hace con
+  el release en Hyprland/Wayland y X11/XWayland, usando `hyprctl`, `grim` y
+  `xdotool` disponibles, y se documenta lo observado.
+- **Pendiente manual:** ratón físico Wayland, IME CJK real, escalado fraccional
+  de GTK3, TUI de OpenCode con configuración aislada/credenciales del usuario,
+  Xorg real y revisión subjetiva de fuentes; `htop` no está instalado.

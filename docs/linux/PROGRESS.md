@@ -304,3 +304,160 @@ hilo lector con `poll`/`stop` y `procfs::sample` ya probados. Implementar la
 ventana mínima GTK3 + Cairo + Pango por FFI con Wayland nativo prioritario y
 compatibilidad X11, manteniendo el aviso sin GUI cuando no haya backend
 disponible y sin tocar las ramas Windows/macOS.
+
+## Fase 2 — Completada (2026-12-17): interfaz gráfica Linux GTK3/Cairo/Pango
+
+### Resumen de implementación
+
+Se implementó el backend gráfico nativo Linux en `src/bin/lucqa-term/linux/`
+con GTK3, GDK, Cairo, Pango, GLib y GObject por FFI manual, sin crates:
+
+- Ventana real con título, tamaño inicial 100×30 calculado por métricas Pango,
+  mínimo 20×5, redimensionable, área de dibujo enfocable y decoraciones del
+  gestor. GDK elige Wayland/X11 según `GDK_BACKEND`; no se usa XWayland como
+  requisito en Wayland. Si GTK falla al inicializar se muestra error y se sale.
+- Renderizado Cairo/Pango de la rejilla de `vt.rs`: ANSI 16, 256, truecolor,
+  fondo/primer plano, negrita, cursiva, subrayado, tenue, inverso, cursor
+  visible con estilos bloque/barra/subrayado, Unicode básico, CJK de doble
+  ancho, iconos PNG existentes, powerline, scrollback, pantalla alternativa y
+  preedit de composición.
+- Entrada con `GtkIMContext` para teclas muertas/composición/internacional,
+  mapeo puro de teclas especiales/función/Keypad/Ctrl/Alt, Ctrl+C/D/Z/L al
+  PTY, foco 1004, ratón SGR/legado en modos 1000/1002/1003, rueda, scrollback y
+  flechas en pantalla alternativa.
+- PTY integrado con `Pty::spawn_with_env`, lector con `poll` + `read_chunk`,
+  respuestas VT, `resize_result`/SIGWINCH, terminación/recogida acotada y
+  cierre limpio; el hilo lector no llama a GTK, avisa por pipe no bloqueante.
+- Rendimiento: repintado dirigido por eventos, agrupación de salida con timeout
+  de 16 ms, diff de filas con `gtk_widget_queue_draw_area`, respeto del clip de
+  Cairo, runs ASCII solo si Pango confirma avance exacto de rejilla, caché
+  acotada de iconos, salida sincronizada con respaldo de 100 ms y sin timer de
+  cursor en reposo.
+- Archivos creados: `src/bin/lucqa-term/linux/{mod,ffi,fuentes,dibujo,entrada,sesion,ventana}.rs`.
+- Archivos modificados: `src/bin/lucqa-term/main.rs` (despacho normal a
+  `linux::main`, `--test` sigue headless y documentación de módulo) y la
+  documentación `docs/linux/{ARCHITECTURE,ROADMAP,PROGRESS,TESTING,DECISIONS}.md`.
+- `Cargo.toml`, `Cargo.lock` y las ramas funcionales de Windows/macOS no se
+  modificaron.
+
+### Decisiones y seguridad FFI
+
+- Tipos opacos para GTK/GDK/Pango/Cairo/GLib; wrappers RAII para descripciones,
+  layouts, métricas y superficies PNG; todos los punteros críticos validados.
+- Callbacks GTK/GLib con `RefCell` + `try_borrow_mut` + `catch_unwind`; el IME
+  usa un buzón `thread_local` para commits/preedit reentrantes, evitando aliases
+  `&mut App` y pánicos que crucen C.
+- Limpieza de fuentes GLib, desconexión del IME y liberación de IME/canal en el
+  cierre; sin callbacks sobre objetos destruidos. Orden de cierre: terminar PTY,
+  esperar/recoger, parar/unir lector, soltar último `Arc<Pty>`.
+- Wayland prioritario y X11 por selección de GDK; sin protocolos exclusivos de
+  Hyprland en el código de la app.
+
+### Verificación real de la Fase 2
+
+| Comando | Resultado real |
+| --- | --- |
+| `cargo check --bin lucqa` | OK, 0 avisos |
+| `cargo check --bin lucqa-term` | OK, 0 avisos |
+| `cargo check --all-targets` | OK, 0 avisos |
+| `cargo test --bin lucqa` | 27 superadas, 0 fallidas, 0 omitidas |
+| `cargo test --bin lucqa-term` | 58 superadas, 0 fallidas, 0 omitidas |
+| `cargo test` | 85 superadas, 0 fallidas, 0 omitidas |
+| `cargo build --release` | OK, 0 avisos |
+| `git diff --check` | OK, código 0 |
+
+- `env -u DISPLAY -u WAYLAND_DISPLAY ./target/release/lucqa-term --test`:
+  **OK** (conserva el modo headless sin abrir ventana: `PTY, entorno, cwd, vt,
+  80x24→100x30, salida 7, cierre limpio`).
+- Nuevas pruebas Linux de Fase 2: **18** (colores ANSI/256/truecolor,
+  atributos, rejilla, coordenadas de ratón, doble ancho, detección de filas
+  cambiadas, render offscreen Cairo/Pango, decodificación de todos los PNG,
+  mapeo de teclado/IME básico/Ctrl/Alt/F1-F12/keypad, ratón SGR/clásico/rueda,
+  métricas Pango y 4 de sesión/ciclo de vida). Ninguna prueba existente se
+  eliminó.
+- Dependencias dinámicas directas (`readelf -d`): `libgtk-3.so.0`, `libgdk-3.so.0`,
+  `libglib-2.0.so.0`, `libgobject-2.0.so.0`, `libpangocairo-1.0.so.0`,
+  `libpango-1.0.so.0`, `libcairo.so.2`, `libgcc_s.so.1`, `libc.so.6`; `ldd`
+  muestra las transitivas estándar de GTK/Wayland/X11/Pango (incluida
+  `libwayland-client.so.0` y libX11), sin VTE/WebKit/Electron.
+
+### Wayland y X11 realmente comprobados
+
+- **Wayland nativo (Hyprland 0.57.2):** cliente `class: lucqa-term`,
+  `xwayland: false`, título OSC actualizado (`~/P/lq-terminal` con Fish);
+  renderizado de colores/CJK/estilos/cursor y prompt con iconos Lucqa sobre
+  capturas `grim`; teclado inyectado con `hyprctl dispatch
+  'hl.dsp.send_shortcut(...)'` en Fish (`echo wayland-fish-ok`), Ctrl+C,
+  `exit` y cierre de ventana por `hl.dsp.window.close()` con código 0 y sin
+  hijos `sleep 30` vivos; redimensionado Wayland con `hl.dsp.window.float` +
+  `hl.dsp.window.resize` actualizó `stty size` de 30×100 a 19×68; múltiples
+  instancias simultáneas (dos ventanas Wayland, dos códigos 0).
+- **X11 sobre XWayland (`GDK_BACKEND=x11`, no Xorg real):** Fish con teclado
+  `xdotool`, tildes/ñ/€/中文, tecla muerta `á`; Bash con Ctrl+C/Z/L/D; Zsh;
+  vim editó y guardó `hola vim ñ` con `:wq`; less mostró pantalla alternativa
+  y la restauró; ratón SGR clic izquierdo/derecho/rueda con bytes `<0;...M/m`,
+  `<2;...M/m`, `<64;...M`, `<65;...M`; rueda de scrollback sobre 120 líneas;
+  redimensionado con `xdotool windowsize` en ventana flotante actualizó PTY y
+  `SIGWINCH` (`30 100`→`41 49`→`19 68`). Cierre por Hyprland y salida de shell
+  con código 0.
+- **Escalado:** `GDK_SCALE=2` en X11/XWayland redujo la rejilla lógica a 20×24
+  frente a 41×49 con escala 1, respetando el factor entero de GDK. Limitación
+  GTK3 Wayland: escalado fraccional no nativo; no se modificó Hyprland.
+- **Aplicaciones:** Fish, Lucqa (por defecto), Bash, Zsh, vim, less y sh
+  ejecutados; `opencode --version` (`opencode v2.3.2`) con `HOME` temporal
+  aislado; TUI real de OpenCode no probada con credenciales/configuración
+  privada. `htop` no instalado (omitido).
+
+### Mediciones reales de rendimiento (release, Wayland)
+
+Método: ventana mapeada en Hyprland; CPU por ticks 100 Hz de `/proc/pid/stat`;
+memoria por RSS/PSS de `/proc/pid/smaps_rollup`; hilos y descriptores por
+`/proc/pid/task` y `/proc/pid/fd`; generador de salida en proceso hijo aparte.
+
+- **Arranque:** 144,7–154,1 ms (primera serie de 3) y 157,7–181,8 ms (segunda),
+  de `Popen` a que `hyprctl -j clients` lista la ventana (incluye sondeo ~5 ms
+  y latencia de `hyprctl`).
+- **Reposo 5 s:** 0 ticks = 0,000 % de un núcleo; RSS 50 960 kB, PSS 24 406 kB,
+  12 hilos, 20 fds. Hijo `sleep 30` aparte: RSS 2 736 kB, PSS 206 kB.
+- **Salida continua controlada 4 s:** 300 líneas/s → 24,00 % CPU (RSS ~52,9 MB,
+  PSS ~26,1 MB); 1 000 líneas/s → 24,75 % (RSS ~56,9 MB, PSS ~30,2 MB);
+  3 000 líneas/s → 27,50 % (RSS ~65,9 MB, PSS ~39,0 MB).
+- **Estrés de salida máxima 4 s:** ~127,7 % de un núcleo (lector + repintado),
+  RSS ~65,9 MB / PSS ~39,1 MB. Es saturación, no uso típico.
+- Optimizaciones aplicadas antes de las cifras finales: runs ASCII con avance
+  verificado, agrupación de repintados a 16 ms, diff de filas y caché acotada
+  de iconos; la carga controlada bajó de ~44–45 % a ~24–27 % y la saturación de
+  ~187 % a ~128 %.
+
+### Riesgos y limitaciones pendientes
+
+- Una sola pestaña/ventana por proceso; no pestañas múltiples, restauración
+  gráfica completa de sesiones, panel de agentes, notificaciones, Quake,
+  atajos globales ni selección/portapapeles/drag-drop/enlaces (fases
+  posteriores).
+- Grafemas complejos, marcas combinantes y ZWJ siguen sin soporte en `vt.rs`.
+- Se mantienen las limitaciones del PTY de Fase 1: procesos con `setsid` no
+  terminados y ventana mínima de comprobación de `start_time` sin `pidfd`.
+- GTK3/Wayland no ofrece escalado fraccional nativo completo; solo se probó
+  escala entera en X11/XWayland.
+- Pruebas manuales pendientes: ratón físico Wayland, IME CJK real, escalado
+  fraccional del monitor, TUI de OpenCode con configuración/credenciales
+  aisladas del usuario, Xorg real (solo XWayland) y revisión visual subjetiva
+  de fuentes. Windows/macOS no se ejecutaron en esta máquina.
+
+### Criterios de aceptación de Fase 2
+
+| Criterio | Estado |
+| --- | --- |
+| Abre ventana gráfica real Linux | Cumplido (Wayland nativo y X11/XWayland) |
+| Shell interactiva | Cumplido (Fish, Lucqa, Bash, Zsh, sh) |
+| Renderizado texto/colores correctamente | Cumplido con capturas y pruebas offscreen |
+| Teclado y ratón básicos | Teclado Wayland/X11 y ratón X11 verificados; ratón físico Wayland pendiente manual |
+| Redimensionado actualiza PTY | Cumplido (Wayland y X11, con SIGWINCH) |
+| Scrollback | Cumplido (rueda sobre 120 líneas) |
+| Pantalla alternativa | Cumplido (less y restauración) |
+| Cierre correcto | Cumplido (ventana, salida de shell, hijos en segundo plano) |
+| Modo headless sigue funcionando | Cumplido (`env -u DISPLAY -u WAYLAND_DISPLAY … --test`) |
+| Sin nuevas dependencias de Cargo | Cumplido |
+| Todas las pruebas automatizadas pasan | Cumplido (85/85, 0 fallidas) |
+| Pruebas visuales pendientes identificadas | Cumplido en `TESTING.md` y este archivo |

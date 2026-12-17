@@ -4,11 +4,14 @@
 
 - Sistema: CachyOS Linux, x86_64, glibc, kernel 7.3.8-1-cachyos.
 - Rust/Cargo: 1.100.1 (edición 2021).
-- Bibliotecas del sistema detectadas en Fase 0: Pango/PangoCairo 1.59.0,
-  GLib 2.90.2, Cairo 1.18.6, GTK3 3.24.52, Fontconfig 2.18.4. En la Fase 1 no
-  se añaden bibliotecas nuevas ni se enlaza GTK3.
-- Shells disponibles comprobadas: `lucqa` (binario release junto a
-  `lucqa-term`), Fish 4.9.3, Bash 5.3.20, Zsh 5.9.2 y `/bin/sh`.
+- Sesión gráfica: Hyprland 0.57.2, Wayland (`WAYLAND_DISPLAY=wayland-1`),
+  XWayland (`DISPLAY=:1`); no es una sesión Xorg real.
+- Bibliotecas del sistema: GTK3/GDK3 3.24.52, Pango/PangoCairo 1.59.0,
+  GLib/GObject 2.90.2, Cairo 1.18.6, Fontconfig 2.18.4.
+- Shells disponibles: Fish 4.9.3, Bash 5.3.20, Zsh 5.9.2, POSIX `/bin/sh` y
+  `lucqa` (binario release hermano). `htop` no está instalado. `opencode`
+  v2.3.2 está en `~/.opencode/bin/opencode` (solo se ejecutó `--version` con
+  `HOME` temporal aislado; su TUI con configuración real queda manual).
 - No se modificó la configuración del sistema ni de Hyprland.
 - No se ejecutaron instalaciones con `sudo`.
 
@@ -29,107 +32,180 @@ git diff --stat
 git status --short
 ```
 
-Verificación headless de release (sin servidor gráfico):
+Modo headless conservado (no requiere servidor gráfico):
 
 ```sh
 env -u DISPLAY -u WAYLAND_DISPLAY ./target/release/lucqa-term --test
 ```
 
-La ejecución normal `./target/release/lucqa-term` debe seguir avisando de que
-el backend gráfico Linux no existe y salir con código 1.
+Dependencias dinámicas del binario release:
 
-Pruebas de estrés controladas de release: repetir la autoverificación headless
-en bucle secuencial y en varios procesos concurrentes, con timeout externo si
-se desea acotar aún más. Las pruebas unitarias ya incluyen bucles acotados de
-sesiones concurrentes, apertura/cierre y líneas de salida.
+```sh
+ldd target/release/lucqa-term
+readelf -d target/release/lucqa-term | grep NEEDED
+```
 
 ## Formato y lint
 
 No existe `rustfmt.toml`, `.rustfmt.toml`, `clippy.toml` ni configuración de
-lint propia del proyecto. Se respeta el estilo existente y no se hace un
-reformateo masivo. No se añaden `allow` nuevos para ocultar avisos: los avisos
-se corrigen en la causa.
+lint propia del proyecto. Se respeta el estilo existente y no se reformatea
+masivamente. No se añaden `allow` nuevos para ocultar avisos; los callbacks y
+errores se corrigen en la causa.
 
-## Pruebas específicas por área
+## Pruebas automatizadas sin servidor gráfico
 
-### PTY y procesos (`pty/unix.rs`)
+`cargo test` no abre ventana ni requiere `DISPLAY`/`WAYLAND_DISPLAY`. Las
+pruebas Linux de Fase 2 son 18 y se ejecutan sin sesión gráfica:
 
-Todas con timeouts y limpieza de la sesión; la prueba de fugas usa un proceso
-hijo aislado para contar `/proc/self/fd` sin interferencia de otras pruebas en
-paralelo.
+- **Colores (`linux::dibujo`):** paleta ANSI 16, cubo 256, grises, truecolor,
+  `INVERSE`, `DIM` y totales de mezcla.
+- **Rejilla y geometría:** `dimensiones_de_la_rejilla` con mínimos; coordenadas
+  de ratón con `PAD`, redondeo y acotación; detección de `filas_cambiadas` con
+  cambios de carácter, atributo y ancho.
+- **Doble ancho:** captura de `Term` con `a中b`, comprobación de `wide`
+  1/2/0, `ancho_celda` y celda no dibujable de la segunda mitad.
+- **Renderizado offscreen:** superficie de imagen Cairo sin ventana; se dibuja
+  fondo truecolor, texto y CJK con PangoCairo y se comprueban píxeles reales;
+  decodificación de todos los PNG de `ICON_PNGS` con la caché acotada.
+- **Teclado (`linux::entrada`):** flechas en modo normal/aplicación,
+  modificadores xterm, F1-F12, Home/End/Page/Insert/Delete, keypad, Return/Tab/
+  Escape/Backspace, Ctrl+C/D/Z/L y Ctrl+Shift+C, Alt+letra, `ñ`, `á`, `€`.
+- **Ratón:** SGR press/release/mods, formato clásico, rueda 64/65 y
+  `lineas_rueda` para disco/suave.
+- **Fuentes:** métricas PangoCairo reales desde contexto offscreen y
+  verificación de avance ASCII.
+- **Sesión/ciclo de vida (`linux::sesion`):** pipe de aviso no bloqueante y
+  liberación de descriptores; lectura VT/cierre con código 3; redimensionado
+  PTY/VT con `stty size`; cierre idempotente; salida masiva sin bloqueo.
+- **Fases anteriores conservadas:** PTY, señales, job control, concurrencia,
+  estrés, fugas de descriptores, `/proc`, sesiones y headless siguen en las 40
+  pruebas previas de `lucqa-term` y las 27 de `lucqa`.
 
-- `master_closes_on_exec`: `FD_CLOEXEC` del maestro.
-- `lectura_escritura_y_comando`: escritura, lectura y `read` interactivo.
-- `codigos_salida_y_sigpipe_por_defecto`: códigos 0/42 y que el hijo recibe
-  `SIGPIPE` por defecto (141).
-- `entorno_directorio_y_argumentos`: entorno explícito, variables ausentes,
-  cwd con espacios y argumentos posicionales.
-- `redimensionado_ioctl` y `redimensionado_propaga_sigwinch`: tamaño visto por
-  el hijo y entrega de `SIGWINCH`.
-- `control_de_trabajos_y_terminacion_de_sesion`: Bash interactivo con trabajo
-  en segundo plano en otro grupo de procesos de la misma sesión; al terminar la
-  sesión no queda proceso vivo.
-- `cierre_de_hijos_en_shell_sin_control_de_trabajos`: hijo de `sh` también se
-  termina al cerrar la sesión.
-- `terminacion_acotada_con_term_ignorado`: `SIGTERM` ignorado y escalada a
-  `SIGKILL` en tiempo acotado.
-- `eof_eio_y_errores_de_lectura_escritura`: EOF/EIO y propagación de errores en
-  descriptor inválido.
-- `multiples_sesiones_concurrentes_y_aislamiento`: 6 sesiones concurrentes con
-  entorno/cwd/salida/código aislados.
-- `estres_sesiones_concurrentes_muchas_lineas`: 4 sesiones concurrentes con 40
-  líneas cada una.
-- `estres_apertura_cierre_y_fugas_fd`: 40 aperturas/cierres y comparación exacta
-  del número de descriptores antes/después; también comprueba estrés de
-  apertura/cierre repetida.
-- `cierre_sin_bloqueo_con_hilo_lector`: hilo lector con `poll` y cierre acotado.
+## Verificación gráfica real
 
-### `/proc` (`procfs.rs`)
+### Wayland nativo
 
-- `parse_stat_nombres_con_espacios_y_parentesis` y
-  `parse_stat_rechaza_basura_y_truncados`.
-- `valores_del_sistema` (tamaño de página y ticks de CPU por `sysconf`).
-- `proceso_actual_legible` y `proceso_que_desaparece_no_provoca_panico`.
-- `memoria_y_cpu_entre_muestras`: RSS, ticks y CPU% > 0 de un hijo que consume
-  CPU entre dos fotos.
-- `proceso_mismo_pid_y_arbol`: árbol, sesión, agregados de memoria/CPU.
-- `signal_process_respeta_start_time`: no señala si el `start_time` no coincide.
+```sh
+GDK_BACKEND=wayland ./target/release/lucqa-term
+GDK_BACKEND=wayland ./target/release/lucqa-term /usr/bin/fish --no-config -i
+```
 
-### Sesiones (`session.rs`)
+Comprobar en Hyprland que el cliente es nativo:
 
-- `guarda_y_recupera_sesion`, `escritura_atomica_y_sin_temporales`,
-  `archivo_inexistente_y_corrupto`, `directorios_con_espacios_y_saneado`,
-  `independencia_entre_sesiones`.
-- `claude_y_opencode_con_fixtures_aislados`: rutas de Claude Code y comando de
-  OpenCode usando un HOME temporal simulado; no usa conversaciones, credenciales
-  ni datos personales reales. No declara verificada la restauración real de
-  conversaciones con agentes instalados.
+```sh
+hyprctl -j clients
+```
 
-### Modo headless (`headless.rs`)
+En las pruebas realizadas apareció `class: "lucqa-term"`, `xwayland: false`,
+`title` actualizado por OSC (`~/P/lq-terminal` con Fish) y cierre limpio, con
+código 0 al salir la shell o cerrar la ventana. Para inyectar teclas en Wayland
+sin instalar utilidades se usó la API Lua de Hyprland:
 
-- `autoverificacion_headless`: ejecuta la misma autoverificación que
-  `lucqa-term --test`, incluyendo PTY, cwd con espacios, `vt.rs`, resize,
-  código de salida 7 y cierre.
-- `modo_script_archivos`: modo `--test teclas.txt salida.txt /bin/sh` y volcado
-  con `codigo_salida=3`.
-- `shells_linux_disponibles`: ejecuta sh, Bash, Zsh y Fish si están instalados,
-  envía un comando, comprueba la salida y código de salida 4.
+```sh
+hyprctl dispatch 'hl.dsp.send_shortcut({ mods = "", key = "e" })'
+hyprctl dispatch 'hl.dsp.send_shortcut({ mods = "CTRL", key = "c" })'
+hyprctl dispatch 'hl.dsp.window.close()'
+hyprctl dispatch 'hl.dsp.window.float({ action = "toggle" })'
+hyprctl dispatch 'hl.dsp.window.resize({ x = 700, y = 500 })'
+```
 
-## Dependencias del sistema para compilar y probar
+### X11
 
-- Cero crates externos; `Cargo.toml`/`Cargo.lock` permanecen sin dependencias.
-- `lucqa-term` en Linux enlaza PangoCairo/Pango/GLib por `mono_fonts()` (Fase 0).
-- El modo headless y las pruebas Linux usan `/proc`, `forkpty`, `poll` y
-  `sysconf`; requieren `/bin/sh`, `/proc` y fuentes instaladas para la prueba de
-  `mono_fonts()`.
+```sh
+GDK_BACKEND=x11 ./target/release/lucqa-term /usr/bin/fish --no-config -i
+```
+
+En este entorno `GDK_BACKEND=x11` usa **XWayland** (`xwayland: true`), no una
+sesión Xorg real. Se usó `xdotool` para teclado, `windowactivate`, `windowsize`
+y botones 1/3/4/5. Si la ventana está en mosaico, para redimensionar desde el
+cliente se activa flotante con Hyprland antes de `xdotool windowsize`.
+
+### Capturas
+
+`grim -g "$AT $SIZE" /tmp/opencode/captura.png` (Wayland y XWayland bajo
+Hyprland) sirvió para inspeccionar visualmente colores, texto, cursor, iconos,
+CJK, pantalla alternativa y scrollback. No se usaron credenciales,
+conversaciones ni configuraciones privadas de agentes.
+
+### Pruebas manuales realizadas
+
+- **Fish en Wayland:** teclado inyectado por Hyprland, `echo`, Ctrl+C, `exit`;
+  el proceso salió con código 0 y la ventana se cerró.
+- **Lucqa por defecto en Wayland:** sin argumentos usa el binario hermano
+  `lucqa`; se visualizaron iconos PNG en color, prompt powerline, entrada y
+  `exit` con cierre limpio.
+- **Fish con tildes/ñ/€/中文 y tecla muerta:** en X11/XWayland se escribieron
+  `tilde:ñ acento:á euro:€ cjk:中文` y se comprobó `á` mediante tecla muerta.
+- **Bash:** Ctrl+C interrumpe `sleep 5`; Ctrl+Z detiene el trabajo y el prompt
+  vuelve; Ctrl+L limpia la pantalla; Ctrl+D cierra la shell y la ventana.
+- **Zsh:** comando `echo ZSH_OK` y `exit`; ventana cerrada con código 0.
+- **Vim:** edición de un archivo temporal, inserción de `hola vim ñ`, Escape y
+  `:wq`; el archivo quedó escrito y la ventana se cerró con código 0.
+- **Less:** pantalla alternativa, flechas, salida con `q` y restauración de la
+  pantalla normal con `ANTES_LESS`/`DESPUES_LESS`.
+- **Ratón (X11/XWayland):** clic izquierdo/derecho y rueda entregaron SGR
+  (`<0;...M/m`, `<2;...M/m`, `<64;...M`, `<65;...M`); rueda recorrió el
+  scrollback de 120 líneas; redimensionado actualizó el PTY (`30 100`→`41 49`→
+  `19 68`) y entregó `SIGWINCH`.
+- **Cierre y salida:** cierre por Hyprland con hijo `sleep 30` en segundo plano
+  terminó el proceso y no dejó hijos vivos; cierre por salida de Fish también.
+- **Múltiples instancias:** dos procesos Wayland simultáneos con dos clientes
+  `lucqa-term` independientes, ambos con código 0.
+- **Escalado entero:** `GDK_SCALE=2` en X11/XWayland redujo las celdas lógicas
+  a 20×24 frente a 41×49 con escala 1, manteniendo el texto nítido.
+- **OpenCode:** `HOME` temporal aislado, `opencode --version` mostró
+  `opencode v2.3.2` en la terminal; la TUI real no se probó con credenciales.
+- **Omitidas:** `htop` no está instalado.
+
+### Pruebas manuales pendientes en Hyprland
+
+- Ratón físico/portapapeles/gestos sobre Wayland nativo (la inyección de ratón
+  Wayland no se hizo sin herramientas adicionales; ratón se verificó en
+  XWayland y el código de eventos es compartido por GDK).
+- Composición IME de idiomas CJK con un método de entrada real (se verificaron
+  commit/preedit, teclas muertas y caracteres internacionales).
+- Escalado fraccional de GTK3 con el monitor de Hyprland a escala no entera
+  (no se modificó la configuración de Hyprland; limitación conocida de GTK3).
+- OpenCode TUI completa con una configuración aislada/credenciales del usuario.
+- Revisión visual subjetiva de fuentes/tamaños y aplicaciones que el usuario
+  use a diario.
+- Prueba en Xorg real (aquí solo se dispuso de XWayland).
+
+## Mediciones de rendimiento
+
+Metodología real en release con `GDK_BACKEND=wayland`, ventana mapeada en
+Hyprland, `/proc/<pid>/stat` (ticks de 100 Hz), `/proc/<pid>/smaps_rollup`
+(RSS/PSS), `/proc/<pid>/task` y `/proc/<pid>/fd`. La carga se genera en un
+proceso hijo distinto y la CPU de `lucqa-term` no incluye la del generador.
+
+- **Arranque:** desde `Popen` hasta que `hyprctl -j clients` muestra la ventana
+  (incluye el coste variable de consultar Hyprland): 144.7–154.1 ms en la
+  primera serie y 157.7–181.8 ms en la segunda; método de sondeo cada ~5 ms.
+- **Reposo (5 s tras 0,8 s de calentamiento):** CPU 0 ticks (0,000 % de un
+  núcleo); RSS 50 960 kB, PSS 24 406 kB, 12 hilos, 20 descriptores abiertos.
+  El shell hijo `sleep 30` suma RSS 2 736 kB / PSS 206 kB (PSS comparte
+  bibliotecas; no se suma como memoria privada).
+- **Reposo prolongado (10 s tras 3 s):** 0–1 tick en 10 s según la muestra
+  (<0,1 % de un núcleo); sin repintados ni temporizadores periódicos propios.
+- **Salida continua controlada (generador escribe cada 10 ms durante 4 s):**
+  300 líneas/s: 24,00 % de un núcleo, RSS ~52,9 MB / PSS ~26,1 MB;
+  1 000 líneas/s: 24,75 %, RSS ~56,9 MB / PSS ~30,2 MB;
+  3 000 líneas/s: 27,50 %, RSS ~65,9 MB / PSS ~39,0 MB. El scrollback está
+  acotado por `vt.rs` (10 000 líneas); la memoria sube con la salida acumulada.
+- **Estrés de salida máxima (sin límite de tasa, 4 s):** CPU ~127,7 % de un
+  núcleo (lector + repintado), RSS ~66 MB. Es una prueba de saturación, no un
+  uso interactivo típico.
+- Tras optimizar runs ASCII, agrupar repintados a 16 ms e invalidar filas, la
+  misma carga controlada bajó de ~44–45 % a ~24–27 % de CPU y la salida máxima
+  de ~187 % a ~128 %.
 
 ## Limitaciones de la verificación
 
-- Las pruebas son unitarias y de integración headless en Linux; no abren
-  ventana porque no existe backend gráfico Linux.
-- No se ejecutó ni se verificó en tiempo de ejecución Windows ni macOS; solo se
-  revisó estáticamente que sus ramas `cfg`, FFI y lógica no se alteren.
-- La prueba de fuentes requiere fuentes instaladas; la de resultados de shells
-  omite una shell si su binario no existe en el entorno.
-- La restauración real de conversaciones de Claude Code/OpenCode no se prueba
-  contra instalaciones reales, solo con fixtures temporales.
+- Las pruebas unitarias/offscreen no abren ventana; las gráficas reales se
+  hicieron con Hyprland/Wayland y X11 vía XWayland, no Xorg real.
+- La RAM/CPU medida corresponde a este entorno y fuente Pango; no se fijan
+  objetivos universales.
+- Windows y macOS no se ejecutaron en esta máquina; solo se revisó estática y
+  funcionalmente que sus ramas no cambian.
+- La restauración real de conversaciones Claude Code/OpenCode no se prueba con
+  datos reales; solo fixtures temporales aislados.

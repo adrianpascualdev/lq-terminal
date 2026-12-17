@@ -2,16 +2,15 @@
 
 ## Principios
 
-- **Sin dependencias externas de Cargo.** `Cargo.toml` no declarará crates. Las
+- **Sin dependencias externas de Cargo.** `Cargo.toml` no declara crates. Las
   bibliotecas del sistema se usan mediante FFI manual (`extern "C"` /
   `extern "system"` y `#[link(...)]`), igual que en Windows y macOS.
-- **Filosofía Lucqa.** Código compacto, legible, en español, con el menor
-  número de capas posible y binarios ligeros.
+- **Filosofía Lucqa.** Código compacto, legible, en español, con el mínimo de
+  capas posible y bajo consumo en reposo.
 - **Portabilidad por ramas explícitas.** Las diferencias de plataforma se
-  separan con `#[cfg(...)]` explícitos para Windows, macOS y Linux. Una rama
-  `not(windows)` no debe suponer comportamiento de macOS en Linux.
-- **Backend real, sin simulaciones.** Hasta que exista un backend gráfico Linux,
-  `lucqa-term` no finge abrir una ventana ni declara implementada la interfaz.
+  separan con `#[cfg(...)]` explícitos para Windows, macOS y Linux.
+- **Backend real.** Linux tiene desde la Fase 2 una ventana GTK3 real con
+  renderizado Cairo/Pango; no hay ventana simulada ni electron/webview/VTE.
 
 ## Plataforma objetivo
 
@@ -21,152 +20,176 @@
 | Arquitectura posterior | ARM64 |
 | Distribución de desarrollo | CachyOS / Arch Linux |
 | Entorno gráfico | Hyprland |
-| Servidor gráfico | Wayland |
+| Servidor gráfico | Wayland nativo prioritario; compatibilidad X11 |
 | Shell del desarrollador | Fish |
-| Compatibilidad | Wayland nativo prioritario, manteniendo X11 |
-| Instancias | Se permiten múltiples instancias |
+| Instancias | Se permiten múltiples procesos/ventanas |
 | Texto | Unicode básico y CJK inicialmente; grafemas complejos después |
 | Modo Quake y atajos globales | Fase posterior |
 
-## Stack gráfico previsto
+## Stack gráfico implementado (Fase 2)
 
-La interfaz gráfica Linux se implementará en la **Fase 2** con:
+La interfaz Linux se implementa con **GTK3 + GDK + Cairo + Pango + GLib +
+GObject** mediante FFI manual, sin crates:
 
-- **GTK3** para ventana, eventos y ciclo de vida por FFI.
-- **Cairo** para dibujo de la superficie.
-- **Pango** para maquetación y fuentes por FFI.
+- `#[link(name = "gtk-3")]`, `gdk-3`, `pangocairo-1.0`, `pango-1.0`, `cairo`,
+  `gobject-2.0`, `glib-2.0` (y las dependencias transitivas del sistema).
+- GDK selecciona el backend gráfico respetando `GDK_BACKEND`; Wayland es el
+  camino principal y X11 funciona a través de XWayland en el entorno probado.
+- No se enlaza ni usa GTK4, VTE, WebKit, Electron, Tauri ni procesos de
+  navegador. No se necesita XWayland para ejecutar en Wayland.
 
-En la Fase 0 solo se usó PangoCairo mediante FFI para enumerar familias
-monoespaciadas (`opts::mono_fonts()`). En la Fase 1 **no se enlaza ni se
-implementa GTK3 ni ninguna ventana Linux**.
+## Estructura del backend Linux
 
-## Estructura actual del repositorio
+`src/bin/lucqa-term/linux/`:
 
-### Shell: `lucqa` (`src/`)
-
-- `src/term.rs`: interfaz común de terminal. Las ramas específicas viven en
-  `src/term/windows.rs` (kernel32) y `src/term/unix.rs` (termios, ioctl,
-  secuencias ANSI; sirve a macOS y Linux).
-- `src/procs.rs`, `src/ai.rs`, `src/builtins.rs`, `src/exec.rs`: contienen
-  ramas Windows y Unix ya separadas en su mayor parte.
-- Módulos portables sin sistema: parser, aritmética, regex, script, editor,
-  historial, completado, temas, prompt, anchos y utilidades tipo Linux (`unix.rs`).
-- La shell compila y sus pruebas unitarias ejecutan en Linux. Esto no equivale
-  a una validación interactiva completa de todas sus funciones.
-
-### Terminal: `lucqa-term` (`src/bin/lucqa-term/`)
-
-| Módulo | Estado en Linux |
+| Módulo | Responsabilidad |
 | --- | --- |
-| `vt.rs` | Emulador VT portable; compila y tiene pruebas |
-| `opts.rs` | Opciones y `mono_fonts()` con Pango por FFI (Fase 0) |
-| `links.rs` | Lógica portable; apertura de enlaces separada por plataforma (Linux con `xdg-open`) |
-| `session.rs` | Guardado atómico y carga de sesión; rutas de Claude/OpenCode con pruebas de fixtures aislados |
-| `status.rs` | Estado de agente portable; la ficha visual depende del backend gráfico |
-| `pty/unix.rs` | Núcleo PTY Unix con `forkpty`; en Linux incluye entorno explícito, señales, reaping, resize, terminación de sesión verificada y cierre seguro |
-| `procfs.rs` | Monitorización Linux por `/proc` sin `ps`/comandos externos; reutilizable por la GUI |
-| `headless.rs` | Modo `lucqa-term --test` Linux sin DISPLAY/WAYLAND_DISPLAY y autoverificación acotada |
-| `agents.rs`, `app.rs`, `gdip.rs`, `menu.rs`, `taskbar.rs`, `win.rs` | Solo Windows |
-| `mac.rs`, `mac/sistema.rs` | Solo macOS |
-| Backend gráfico Linux | **No existe todavía** (Fase 2) |
+| `mod.rs` | Entrada `linux::main(args)`, que delega en la ventana |
+| `ffi.rs` | Tipos opacos, declaraciones FFI, `conectar` de señales, wrappers RAII de Pango/Cairo y decodificador PNG por stream de Cairo |
+| `fuentes.rs` | Selección de fuente (`LUCQA_FONT` o `monospace`), descripciones normal/negrita/cursiva, métricas fijas de celda y verificación de avance para agrupar runs ASCII |
+| `dibujo.rs` | Paleta ANSI/256/truecolor, atributos, fondo, texto, cursor, iconos PNG, powerline, preedit, captura de vista, detección de filas cambiadas y render con clip |
+| `entrada.rs` | Mapeo puro de teclas GDK y ratón a secuencias del PTY (funciones probables sin ventana) |
+| `sesion.rs` | Hilo lector PTY → `vt.rs`, respuestas al PTY, aviso al hilo principal mediante pipe no bloqueante y cierre acotado |
+| `ventana.rs` | Ventana GTK3, configuración de eventos, bucle GTK, callbacks seguros, IME, redibujado agrupado/filas, título y ciclo de vida |
 
-`main.rs` de `lucqa-term` mantiene ramas explícitas: Windows llama a `app`,
-macOS llama a `mac`, Linux atiende `--test` con el modo headless y, para la
-ejecución normal, informa de que el backend gráfico aún no está implementado y
-termina con error, sin simular una ventana.
+Módulos compartidos reutilizados sin duplicar el motor: `vt.rs`, `width.rs`,
+`glyphs.rs`, `pty/unix.rs`, `procfs.rs`, `opts.rs`, `status.rs`, `session.rs` y
+`headless.rs`. `pty/unix.rs` sigue siendo el único PTY; no se reescribió.
 
-## Núcleo PTY Linux (Fase 1)
+## Seguridad FFI y callbacks
 
-- Se mantiene **`forkpty`**: el hijo queda como líder de sesión y adquiere la
-  terminal de control. No se ha reescrito el backend con `openpty`/`fork`.
-- `Pty::spawn()` conserva el comportamiento Unix existente (entorno heredado).
-  `Pty::spawn_with_env()` (Linux) prepara el `envp` y resuelve el PATH en el
-  padre antes del fork y usa `execve`, sin modificar variables de entorno
-  globales. `chdir` falla con código 126 si el directorio no se puede usar.
-- `SPAWN_LOCK` serializa `forkpty` y la activación de `FD_CLOEXEC` del maestro
-  para evitar que otro hilo que cree un PTY herede el descriptor antes de
-  marcarlo.
-- Entre `fork` y `exec` solo se usan `CString`/punteros ya preparados, `chdir`,
-  `execve`/`execvp`, `_exit` y, en Linux, restauración de señales con
-  `signal`/`sigemptyset`/`sigprocmask`. No se reserva memoria.
-- En Linux el hijo restaura señales comunes a `SIG_DFL` (especialmente
-  `SIGPIPE`, que el runtime de Rust ignora) y vacía la máscara de bloqueo.
-- `read_chunk`/`write_all` distinguen EOF/EIO (`Ok(0)`), reintentan EINTR y
-  propagan errores reales. Los wrappers históricos `read`/`write` conservan su
-  firma para macOS y los llamadores existentes.
-- `resize_result` devuelve el resultado de `TIOCSWINSZ`; el kernel propaga
-  `SIGWINCH` al grupo en primer plano (comprobado en pruebas).
-- `wait_exit`/`try_wait_exit`/`wait_exit_timeout` serializan `waitpid` con un
-  mutex y guardan el código una sola vez, evitando dobles recogidas y
-  bloqueos indefinidos. `alive` comprueba `/proc` en Linux (estado y tiempo de
-  inicio) en lugar de fiarse solo de `kill(pid, 0)`.
-- `Pty` no ofrece un `close` que cierre el maestro mientras otro hilo lo usa:
-  el cierre ocurre en `Drop` cuando ya no queda ninguna `Arc`; el patrón del
-  modo headless es terminar la sesión, recoger el hijo, parar/unir el hilo
-  lector y soltar el último `Arc`.
+- Objetos nativos representados por tipos opacos (`GtkWidget`, `GdkEvent`,
+  `PangoLayout`, `Cairo`, `CairoSurface`, etc.). Cada retorno que puede ser nulo
+  se comprueba antes de usarlo.
+- Ownership explícito: descripciones Pango, layouts, métricas y superficies PNG
+  están en wrappers con `Drop` (`pango_font_description_free`,
+  `g_object_unref`, `pango_font_metrics_unref`, `cairo_surface_destroy`). Los
+  iconos se cachean en un `HashMap` acotado por `ICON_PNGS.len()`.
+- `g_signal_connect_data` se encapsula en `conectar`; el puntero de callback se
+  convierte al `GCallback` de GLib en un único punto documentado.
+- El estado de la app vive en `Box<RefCell<App>>`; los callbacks usan
+  `try_borrow_mut` y `catch_unwind` para que un panic de Rust no cruce a C. Si
+  un callback intenta reentrar mientras `App` está prestada, no se corrompe el
+  estado.
+- Los callbacks `commit`/`preedit-changed` del `GtkIMContext` pueden ejecutarse
+  anidadamente dentro de `gtk_im_context_filter_keypress`: dejan el texto en un
+  buzón `thread_local` y el callback exterior lo drena al volver. Así no se
+  crea un alias `&mut App`.
+- No se invoca ninguna función GTK o GDK desde el hilo lector del PTY. El lector
+  solo escribe bytes en el pipe del `Despertador`; el hilo principal recibe el
+  aviso mediante un `GIOChannel` añadido con `g_io_add_watch`.
+- Al cerrar se eliminan las fuentes GLib (IO, timeout de sincronización y
+  timeout de repintado), se desconectan los handlers del IME, se limpia el
+  cliente GDK del IME, se termina/recoge el PTY, se une el lector y se liberan
+  IME/canal en `Drop`. Los callbacks pendientes no pueden tocar objetos ya
+  destruidos.
 
-### Terminación segura de la sesión
+## Ciclo de vida y PTY
 
-`Pty::terminate(grace)` en Linux:
+- `ventana.rs` llama a `opts::load()` y prepara el entorno explícito del hijo
+  antes de crear hilos; el PTY se crea con `Pty::spawn_with_env`.
+- El hilo lector usa `wait_readable(50 ms)` + `read_chunk`, alimenta `Term` bajo
+  su mutex, escribe las respuestas del VT (`t.replies`) y avisa al pipe. No
+  toca GTK.
+- La captura de la vista para dibujar clona solo las filas visibles bajo el
+  mutex; el render ocurre después sin bloquear al lector.
+- Cuando la shell termina (EOF/EIO), el lector marca `eof` y avisa; el hilo
+  principal destruye la ventana, `Sesion::cerrar` termina la sesión, recoge el
+  código, detiene y une el lector, y se libera el último `Arc<Pty>` (cierre del
+  maestro). El mismo camino se usa al cerrar la ventana.
+- `Sesion::cerrar` es idempotente y acotado; si la shell ya había salido, se
+  recoge su código. No se cierra el descriptor maestro mientras el lector lo
+  usa porque el `Arc` se suelta solo después del `join`.
+- La limitación de la Fase 1 sigue vigente: procesos que se desacoplan con
+  `setsid` no los alcanza `Pty::terminate`; y si la shell ya fue recogida, no se
+  buscan residuales por `sid` para no arriesgar PIDs reutilizados.
 
-1. Toma una foto de `/proc`, localiza la shell y verifica su `start_time` y que
-   siga siendo líder de sesión (`sid == pid`).
-2. Reúne a los procesos vivos con `sid == pid_shell` (así incluye trabajos de
-   job control con otro grupo de procesos, no solo `pgid` de la shell).
-3. Envía `SIGTERM` proceso a proceso verificando `start_time` justo antes de
-   cada señal.
-4. Espera hasta `grace`, reescanea la sesión por si aparecieron nuevos
-   procesos y envía `SIGKILL` a los que sigan vivos.
-5. No persigue procesos que hayan creado otra sesión con `setsid`: quedan
-   fuera por decisión de diseño. Tampoco se señala una sesión si la shell ya
-   fue recogida, para no arriesgar un PID reutilizado.
+## Renderizado
 
-## Monitorización `/proc`
+- **Rejilla fija:** `Fuentes` mide el avance de `MMMMMMMMMM` y la altura de
+  línea con Pango una sola vez; cada celda se posiciona con
+  `PAD + columna * ancho` / `PAD + fila * alto`. El ancho de Pango por glifo
+  nunca decide la posición de la siguiente columna.
+- **Colores:** paleta de 16 colores ANSI de Lucqa, cubo 6×6×6 y grises de 256,
+  truecolor 24 bits, default fg/bg, `DIM` por mezcla con el fondo, `INVERSE`
+  por intercambio, `BOLD`/`ITALIC` por descripción Pango y `UNDER` por rectángulo
+  Cairo. Temas coherentes con Windows/macOS.
+- **Celdas:** se saltan las mitades `wide == 2`; los caracteres de ancho 2 se
+  dibujan desde la primera celda y ocupan dos columnas de fondo. Los iconos PNG
+  existentes (`glyphs::icon_index`) se dibujan escalados sobre dos celdas y los
+  separadores powerline (`U+E0B0..E0B7`) con trazados Cairo a medida.
+- **Cursor:** visible, oculto, bloque/barra/subrayado según `cursor_style` del
+  VT; con foco invertido en bloque o barra/subrayado, sin foco contorno. No hay
+  bitácora de parpadeo continua (sin actividad en reposo).
+- **Scrollback y pantalla alternativa:** la vista captura desde el historial
+  según `scroll`; la rueda recorre historial en pantalla normal, envía flechas
+  al programa en pantalla alternativa y eventos de ratón cuando el modo está
+  activo.
+- **Salida sincronizada:** si `Term.sync` está activo se difiere el repintado y
+  se programa un respaldo de 100 ms; al limpiarse se dibuja.
+- **Rendimiento:** los avisos de salida se agrupan con un timeout de 16 ms; un
+  diff por filas (`filas_cambiadas`) usa `gtk_widget_queue_draw_area` solo en la
+  franja modificada (incluyendo cursor anterior/nuevo y preedit). El render
+  respeta el rectángulo de recorte de Cairo y calcula las filas intersectadas.
+  Los tramos ASCII del mismo color/estilo se dibujan con un solo layout Pango
+  solo si `Fuentes` verificó al arrancar que su avance coincide con la rejilla;
+  si no, se dibuja celda a celda.
 
-`procfs.rs` ofrece `ProcInfo` y `Snapshot` con PID, PPID, grupo, sesión,
-nombre, estado, tiempo de inicio, RSS en bytes, ticks de CPU, CPU% entre
-muestras, árbol de descendientes (`subtree`), miembros de sesión
-(`session_members`) y utilidades de agregación. No lanza `ps`, `top` ni ningún
-comando externo.
+## Entrada
 
-- `/proc/<pid>/stat` se parsea tomando el nombre entre el primer `(` y el
-  último `)`, de modo que nombres con espacios o paréntesis no rompen los
-  campos.
-- Los procesos que desaparecen o no se pueden leer se omiten sin pánico.
-- Los cálculos usan aritmética saturante; el tamaño de página y los ticks de
-  CPU se obtienen con `sysconf(_SC_PAGESIZE)` y `sysconf(_SC_CLK_TCK)`.
-- La memoria agregada es la suma de RSS y puede duplicar páginas compartidas
-  entre procesos. La CPU% es por proceso entre dos `Snapshot` con el mismo
-  `(pid, start_time)`; puede superar 100 % en procesos multihilo y la suma de
-  un árbol es la suma de sus procesos.
+- Se conectan `key-press-event`, `button-press-event`, `button-release-event`,
+  `motion-notify-event`, `scroll-event`, `focus-in/out-event`,
+  `size-allocate`, `realize` y `destroy` sobre el `GtkDrawingArea`.
+- **Teclado:** `GtkIMContext` multicontexto procesa primero las teclas sin
+  Ctrl/Alt/Compositor: esto cubre teclas muertas, composición, `ñ`, tildes,
+  símbolos y caracteres de teclados internacionales. Ctrl/Alt se mapean
+  explícitamente con `entrada::mapear_tecla`; Ctrl+C/D/Z/L llegan como bytes de
+  control al PTY. Flechas, Home/End, Page Up/Down, Insert/Delete, F1-F12,
+  keypad y modificadores xterm están cubiertos y probados; el modo de cursor de
+  aplicación del VT se respeta. Shift+PageUp/PageDown recorre el historial.
+  Shift+Tab envía `ESC[Z`. No se intercepta globalmente el teclado de Hyprland.
+- **IME:** commit envía los bytes al PTY; preedit se guarda y se muestra en la
+  celda del cursor; la ubicación del cursor se comunica a GTK para la ventana
+  de candidatos.
+- **Ratón:** botones 1/2/3 con modos 1000/1002/1003 y formato 1006 SGR o
+  clásico; rueda como botones 64/65 al programa si pidió ratón; arrastre con
+  botón; coordenadas 1-based calculadas desde la celda. En Fase 2 no hay
+  selección/copia/pegado ni arrastrar y soltar (Fase 3).
 
-## Sesiones y modo headless
+## Ventana, tamaño y escalado
 
-- `session.rs` separa codificación/decodificación de las funciones de archivo
-  (`save_to`/`load_from`) para pruebas aisladas. La escritura usa temporal
-  único en la misma carpeta, `sync_all` y renombrado atómico; al guardar una
-  sesión vacía se elimina el archivo. Un archivo corrupto o inexistente no
-  provoca pánico; la pestaña activa fuera de rango se ajusta.
-- Las rutas de Claude Code se derivan de `~/.claude/projects/<slug>` con el
-  mismo criterio de sustitución de caracteres, y OpenCode usa `opencode -c`.
-  Las pruebas usan fixtures temporales; la restauración real de conversaciones
-  con agentes instalados no se declara verificada.
-- `lucqa-term --test` sin argumentos ejecuta una autoverificación acotada: PTY,
-  entorno explícito, cwd con espacios, texto procesado por `vt.rs`,
-  redimensionado 80x24→100x30, código de salida y cierre limpio. Con
-  `teclas.txt salida.txt [orden...]` usa el formato de pulsaciones de macOS y
-  añade `codigo_salida` al volcado final.
+- `gtk_window_new(GTK_WINDOW_TOPLEVEL)`, título inicial `lucqa`, tamaño inicial
+  100×30 celdas calculado con las métricas de la fuente, mínimo 20×5 celdas y
+  redimensionable; decoraciones nativas cuando el gestor las pone.
+- `size-allocate` y el propio draw recalculan columnas/filas con
+  `dimensiones_rejilla`, actualizan `Term` y solo llaman a `ioctl(TIOCSWINSZ)`
+  cuando cambian las dimensiones, propagando `SIGWINCH` a la shell.
+- Se respeta el factor de escala entero de GDK: GTK/Cairo escalan el contexto
+  de dibujo y las métricas lógicas se mantienen. `GDK_SCALE=2` se comprobó en
+  X11/XWayland (la rejilla se reduce a la mitad de columnas/filas físicas y el
+  texto se ve al doble). GTK3 en Wayland no implementa escalado fraccional
+  nativo completo (el compositor escala la superficie o usa enteros); es una
+  limitación conocida de GTK3, no se modifica Hyprland.
+- El título se actualiza con las secuencias OSC existentes (`Term.title`),
+  recortando el prefijo `lucqa` como el resto de plataformas; un título vacío
+  vuelve a `lucqa`.
 
-## Limitaciones conocidas de la Fase 1
+## Limitaciones conocidas de la Fase 2
 
-- No hay backend gráfico Linux ni renderizado de terminal en Linux.
-- Wayland nativo/X11 en GTK3 y el renderizado Unicode/CJK quedan para Fase 2+.
-- Los procesos que se desacoplan de la sesión con `setsid` no los termina
-  `Pty::terminate`; si la shell ya fue recogida tampoco se buscan miembros
-  residuales por `sid` para evitar señalar PIDs reutilizados.
-- La verificación de identidad antes de `kill` reduce el riesgo de PID
-  reutilizado pero no sustituye a `pidfd`; la ventana residual es mínima y se
-  documenta como limitación conocida.
-- La suma de RSS puede contar varias veces memoria compartida.
-- Windows y macOS se conservan por revisión estática y ramas `cfg`; no se han
-  ejecutado en esta máquina Linux.
+- Una sola pestaña/ventana por proceso; no hay pestañas múltiples, restauración
+  gráfica completa de sesiones, panel de agentes, notificaciones, modo Quake ni
+  atajos globales (fases posteriores).
+- Sin selección de texto, portapapeles, arrastrar y soltar ni apertura de
+  enlaces (Fase 3).
+- `vt.rs` no implementa grafemas complejos, marcas combinantes ni secuencias
+  ZWJ; los caracteres combinantes de ancho cero se ignoran como en el resto de
+  plataformas. Unicode básico y CJK de doble ancho sí se renderizan.
+- La pantalla alternativa y el scrollback dependen del emulador existente; no
+  se añadió búsqueda visual (Fase 3).
+- No hay soporte de `pidfd` (ventana mínima de comprobación de `start_time`) ni
+  terminación de procesos que hayan hecho `setsid`; se mantiene la limitación
+  documentada de la Fase 1.
+- El escalado fraccional de GTK3 en Wayland no está resuelto; no se tocó la
+  configuración del compositor.
+- Windows y macOS no se ejecutaron en esta máquina Linux; sus ramas no se
+  modificaron funcionalmente.

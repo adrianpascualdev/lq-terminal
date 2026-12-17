@@ -35,45 +35,56 @@ interfaz gráfica**, reutilizando al máximo el código existente.
   reaping y cierre acotado de la sesión.
 - Terminar procesos de la sesión (incluidos grupos de trabajos distintos al de
   la shell) verificando identidad frente a reutilización de PID.
-- Añadir un módulo Linux de monitorización por `/proc` reutilizable por la GUI.
+- Añadir un módulo Linux de monitorización por `/proc` reutilizable.
 - Implementar `lucqa-term --test` headless sin DISPLAY ni WAYLAND_DISPLAY, con
   autoverificación acotada y modo de archivos equivalente al de macOS.
 - Añadir pruebas de PTY, señales, control de trabajos, concurrencia, estrés,
   fugas de descriptores y sesiones/restauración con fixtures aislados.
-- Mantener intacta la interfaz normal: en Linux sigue avisando de que el
-  backend gráfico no existe.
+- Mantener intacta la interfaz normal.
 
 Criterio de salida: compilación y pruebas sin avisos, modo headless verificado
 sin servidor gráfico, shells disponibles comprobadas y documentación con
-resultados reales. La interfaz gráfica **no** pertenece a esta fase.
+resultados reales.
 
-## Fase 2 — Interfaz gráfica Linux mínima (no iniciada)
+## Fase 2 — Interfaz gráfica Linux mínima (completada)
 
 Objetivo: primera ventana real de `lucqa-term` en Linux con GTK3 + Cairo + Pango
 por FFI, sobre el núcleo de la Fase 1.
 
-- Ventana GTK3 y bucle de eventos por FFI, con Wayland nativo como prioridad y
-  compatibilidad X11 mediante la selección de backend de GDK.
-- Superficie Cairo y renderizado básico con Pango para texto Unicode básico y
-  CJK inicial.
-- Conectar una pestaña al `pty/unix.rs` y al módulo `/proc` ya existentes, sin
-  reescribir el PTY.
-- Entrada de teclado, salida, redimensionado y cierre limpio usando los
-  mecanismos seguros de sesión de la Fase 1.
-- Múltiples instancias sin bloqueo global.
-- Pruebas de humo en Wayland/Hyprland y verificación de compilación/enlazado.
+- Ventana GTK3 y bucle de eventos por FFI, con Wayland nativo prioritario y
+  compatibilidad X11 mediante `GDK_BACKEND`.
+- Renderizado con Cairo y Pango: ANSI/256/truecolor, atributos, cursor, Unicode
+  básico, CJK de doble ancho, iconos PNG, powerline, scrollback y pantalla
+  alternativa.
+- PTY integrado con `spawn_with_env`, hilo lector con `poll`, respuestas VT,
+  redimensionado/SIGWINCH y cierre acotado; sin GTK desde el hilo lector.
+- Entrada de teclado con `GtkIMContext` (teclas muertas, composición e
+  internacional), teclas especiales/función, Ctrl/Alt, ratón SGR/clásico y
+  rueda; foco y título OSC.
+- Reducción de consumo con repintado dirigido por eventos, agrupación de
+  actualizaciones (16 ms), diff de filas, caché acotada de iconos y sin timers
+  en reposo.
+- Pruebas unitarias/offscreen sin servidor gráfico y verificación real en
+  Wayland/Hyprland y X11/XWayland.
+- Sin pestañas múltiples, restauración gráfica completa, panel de agentes,
+  notificaciones, Quake ni atajos globales.
 
-Criterio de salida: abrir una shell real en una ventana Linux, escribir comandos
-y ver su salida, con cierre y redimensionado correctos; documentar lo no probado.
+Criterio de salida: ventana real abierta en Wayland, shell interactiva
+funcionando, renderizado/teclado/ratón/redimensionado/scrollback/alternativa
+verificados, cierre limpio, headless conservado y pruebas visuales pendientes
+identificadas explícitamente.
 
-## Fase 3 — Paridad funcional de terminal Linux
+## Fase 3 — Paridad funcional de terminal Linux (no iniciada)
 
-- Pestañas, barra de estado, sesión y restauración visual.
-- Menús y pantalla de opciones Linux (incluida la selección de fuentes de la
-  Fase 0).
+- Pestañas y barra de pestañas Linux.
+- Restauración visual de sesiones (la persistencia base ya existe).
+- Menús y pantalla de opciones Linux (incluida la selección de fuentes).
+- Selección de texto, copiar/pegar, portapapeles (`wl-copy`/`xclip`/`xsel`) y
+  arrastrar y soltar.
 - Enlaces con Ctrl+clic usando el comportamiento Linux ya separado.
-- Portapapeles (`wl-copy`/`xclip`/`xsel`) y búsqueda en historial.
-- Notificaciones de escritorio y progreso cuando corresponda.
+- Búsqueda en historial y notificaciones de escritorio/progreso cuando
+  corresponda.
+- Panel de estadísticas de agentes reutilizando `procfs.rs`.
 
 ## Fase 4 — Texto y experiencia Linux
 

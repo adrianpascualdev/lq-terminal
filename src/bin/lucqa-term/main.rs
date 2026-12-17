@@ -1,9 +1,9 @@
 //! lucqa-term: terminal ligera con ventana propia, sin crates.
 //!
 //! Windows: Win32 + GDI + ConPTY (`app.rs`). macOS: AppKit + CoreText por el runtime de
-//! Objective-C y un pty de Unix (`mac/`). Linux: todavía no tiene backend gráfico; en la
-//! Fase 0 solo compila con el emulador (`vt.rs`) y el pty de Unix (`pty/unix.rs`) preparados
-//! para las siguientes fases. El emulador (`vt.rs`) es el mismo en las tres plataformas.
+//! Objective-C y un pty de Unix (`mac/`). Linux: ventana GTK3 + Cairo + Pango por FFI
+//! (`linux/`) sobre el núcleo PTY de Unix; Wayland nativo prioritario y compatibilidad X11.
+//! El emulador (`vt.rs`) es el mismo en las tres plataformas.
 //!
 //! Pestañas (Ctrl+Mayús+T), modo Quake (`--quake`: baja desde arriba con Win+º),
 //! Ctrl+clic en rutas y URLs, búsqueda en el historial (Ctrl+Mayús+F) y progreso en la
@@ -12,11 +12,13 @@
 
 #[path = "../../glyphs.rs"]
 mod glyphs;
-// En Linux los módulos compartidos se exponen mientras el backend gráfico los
-// consume; siguen compilándose y probándose en Linux. En Windows/macOS los usan
+// En Linux los módulos compartidos se exponen y los consume el backend gráfico
+// `linux/`; siguen compilándose y probándose en Linux. En Windows/macOS los usan
 // `app` y `mac` y permanecen privados.
 #[cfg(target_os = "linux")]
 pub mod headless;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "linux")]
 pub mod links;
 #[cfg(not(target_os = "linux"))]
@@ -81,6 +83,5 @@ fn main() {
     if args.first().map(String::as_str) == Some("--test") {
         std::process::exit(headless::run(&args[1..]));
     }
-    eprintln!("lucqa-term: el backend gráfico para Linux aún no está implementado (Fase 2).");
-    std::process::exit(1);
+    std::process::exit(linux::main(&args));
 }

@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Qué ejecutar: los argumentos, o `lucqa` junto a este ejecutable, o la shell del usuario.
-fn shell_argv(args: &[String]) -> Vec<String> {
+pub(crate) fn shell_argv(args: &[String]) -> Vec<String> {
     if !args.is_empty() {
         return args.to_vec();
     }
@@ -40,7 +40,7 @@ fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
 }
 
 /// Entorno del hijo preparado sin modificar el entorno global del proceso.
-fn child_env() -> Vec<(String, String)> {
+pub(crate) fn child_env() -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = env::vars().collect();
     set_env(&mut env, "TERM", "xterm-256color");
     set_env(&mut env, "COLORTERM", "truecolor");
