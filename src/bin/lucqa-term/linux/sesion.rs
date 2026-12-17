@@ -155,6 +155,12 @@ impl Sesion {
         self.pty.write_all(datos)
     }
 
+    /// Escritura no bloqueante para el hilo gráfico: `Ok(0)` si el PTY no admite más
+    /// bytes ahora mismo (la cola de la ventana reintentará más tarde).
+    pub fn try_escribir(&self, datos: &[u8]) -> io::Result<usize> {
+        self.pty.try_write(datos)
+    }
+
     pub fn redimensionar(&self, cols: usize, rows: usize) -> io::Result<()> {
         let (c, r) = {
             let mut t = self.term();

@@ -129,6 +129,17 @@ pub fn mapear_tecla(keyval: u32, estado: u32, app_cursor: bool) -> Option<Vec<u8
     Some(c.encode_utf8(&mut buf).as_bytes().to_vec())
 }
 
+/// Código de movimiento que corresponde según el modo de ratón activo:
+/// 1000 no informa movimiento; 1002 solo con botón pulsado; 1003 siempre (35 sin botón,
+/// 32+botón durante arrastre).
+pub fn codigo_movimiento(modo: u16, boton_activo: Option<u8>) -> Option<u8> {
+    match (modo, boton_activo) {
+        (1003, Some(b)) | (1002, Some(b)) => Some(32 + b),
+        (1003, None) => Some(35),
+        _ => None,
+    }
+}
+
 /// Bytes de un evento de ratón. En SGR (1006) las coordenadas son 1-based y se usa
 /// `M`/`m`; en el formato clásico se codifican como bytes (coordenadas acotadas a 223).
 pub fn reporte_raton(boton: u8, columna: usize, fila: usize, soltar: bool, sgr: bool, mods: u8) -> Vec<u8> {
@@ -142,7 +153,7 @@ pub fn reporte_raton(boton: u8, columna: usize, fila: usize, soltar: bool, sgr: 
     }
 }
 
-/// Líneas de scrollback que produce un evento de rueda.
+/// Líneas de scrollback que produce un evento de rueda discreto o de un solo delta.
 pub fn lineas_rueda(direccion: i32, delta_y: f64) -> i32 {
     match direccion {
         GDK_SCROLL_UP => 3,
@@ -158,6 +169,112 @@ pub fn lineas_rueda(direccion: i32, delta_y: f64) -> i32 {
         }
         _ => 0,
     }
+}
+
+pub const MAX_LINEAS_RUEDA: i32 = 20;
+
+/// Unidades GDK de rueda suave por línea de scrollback. Verificado con GDK3 en
+/// Wayland: una muesca de rueda llega como `delta_y ≈ ±1.5` (unidades de scroll, no
+/// píxeles) y debe desplazar las mismas 3 líneas que el evento discreto.
+pub const UNIDAD_RUEDA_LINEA: f64 = 0.5;
+
+/// Acumula los deltas suaves GDK en unidades de scroll hasta completar líneas de
+/// scrollback. Evita que cada evento táctil mínimo genere un desplazamiento completo,
+/// responde a deltas fraccionarios y acota ráfagas enormes. Un cambio de signo
+/// reinicia el resto parcial para que invertir la dirección responda de inmediato.
+pub struct AcumuladorRueda {
+    resto: f64,
+}
+
+impl AcumuladorRueda {
+    pub fn nuevo() -> Self {
+        Self { resto: 0.0 }
+    }
+
+    pub fn resto(&self) -> f64 {
+        self.resto
+    }
+
+    pub fn reiniciar(&mut self) {
+        self.resto = 0.0;
+    }
+
+    pub fn lineas(&mut self, direccion: i32, delta_y: f64, unidad_linea: f64) -> i32 {
+        match direccion {
+            GDK_SCROLL_UP => {
+                self.resto = 0.0;
+                3
+            }
+            GDK_SCROLL_DOWN => {
+                self.resto = 0.0;
+                -3
+            }
+            GDK_SCROLL_SMOOTH => {
+                if !delta_y.is_finite() || !unidad_linea.is_finite() || unidad_linea <= 0.0 {
+                    return 0;
+                }
+                // En GDK el delta hacia arriba es negativo; `resto` positivo = scroll arriba.
+                let delta_arriba = -delta_y;
+                if delta_arriba != 0.0
+                    && self.resto != 0.0
+                    && delta_arriba.signum() != self.resto.signum()
+                {
+                    self.resto = 0.0;
+                }
+                self.resto += delta_arriba;
+                let bruto = (self.resto / unidad_linea).trunc();
+                if !bruto.is_finite() {
+                    self.resto = 0.0;
+                    return 0;
+                }
+                let pasos = bruto.clamp(-(MAX_LINEAS_RUEDA as f64), MAX_LINEAS_RUEDA as f64) as i32;
+                self.resto -= pasos as f64 * unidad_linea;
+                let max_resto = unidad_linea * MAX_LINEAS_RUEDA as f64;
+                if !self.resto.is_finite() || self.resto.abs() > max_resto {
+                    self.resto = 0.0;
+                }
+                pasos
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// Interpreta un evento de rueda GDK comprobando los retornos de los dos getters.
+///
+/// Importante: en GDK un evento `GDK_SCROLL_SMOOTH` hace que
+/// `gdk_event_get_scroll_direction` devuelva `FALSE` y escriba `0` en la dirección;
+/// `0` coincide con `GDK_SCROLL_UP`. No se debe usar ese valor si el retorno es falso:
+/// en ese caso los deltas de `gdk_event_get_scroll_deltas` son los que mandan.
+pub fn lineas_evento_rueda(
+    acumulador: &mut AcumuladorRueda,
+    tiene_direccion: bool,
+    direccion: i32,
+    tiene_deltas: bool,
+    delta_y: f64,
+    unidad_linea: f64,
+) -> i32 {
+    if tiene_direccion {
+        match direccion {
+            GDK_SCROLL_UP | GDK_SCROLL_DOWN => acumulador.lineas(direccion, 0.0, unidad_linea),
+            _ => 0,
+        }
+    } else if tiene_deltas {
+        acumulador.lineas(GDK_SCROLL_SMOOTH, delta_y, unidad_linea)
+    } else {
+        0
+    }
+}
+
+/// Código de botón SGR para un evento de rueda: 64 arriba, 65 abajo.
+pub fn codigo_boton_rueda(lineas: i32) -> u8 {
+    if lineas > 0 { 64 } else { 65 }
+}
+
+/// Posición de scrollback tras desplazarse `lineas` (positivo = hacia arriba/antiguo,
+/// negativo = hacia abajo/reciente) acotada a `[0, maximo]`.
+pub fn mover_scroll(actual: usize, lineas: i64, maximo: usize) -> usize {
+    (actual as i64 + lineas).clamp(0, maximo as i64) as usize
 }
 
 #[cfg(test)]
@@ -239,5 +356,157 @@ mod tests {
         assert_eq!(lineas_rueda(GDK_SCROLL_SMOOTH, -2.0), 1);
         assert_eq!(lineas_rueda(GDK_SCROLL_SMOOTH, 2.0), -1);
         assert_eq!(lineas_rueda(GDK_SCROLL_LEFT, 0.0), 0);
+    }
+
+    #[test]
+    fn modos_de_movimiento_de_raton() {
+        assert_eq!(codigo_movimiento(0, None), None);
+        assert_eq!(codigo_movimiento(1000, None), None);
+        assert_eq!(codigo_movimiento(1000, Some(0)), None);
+        assert_eq!(codigo_movimiento(1002, None), None);
+        assert_eq!(codigo_movimiento(1002, Some(0)), Some(32));
+        assert_eq!(codigo_movimiento(1002, Some(2)), Some(34));
+        assert_eq!(codigo_movimiento(1003, None), Some(35));
+        assert_eq!(codigo_movimiento(1003, Some(1)), Some(33));
+    }
+
+    #[test]
+    fn acumulador_de_scroll_suave() {
+        let mut a = AcumuladorRueda::nuevo();
+        // Cuatro eventos de -4 px con celdas de 16 px producen una sola línea hacia arriba.
+        assert_eq!(a.lineas(GDK_SCROLL_SMOOTH, -4.0, 16.0), 0);
+        assert_eq!(a.lineas(GDK_SCROLL_SMOOTH, -4.0, 16.0), 0);
+        assert_eq!(a.lineas(GDK_SCROLL_SMOOTH, -4.0, 16.0), 0);
+        assert_eq!(a.lineas(GDK_SCROLL_SMOOTH, -4.0, 16.0), 1);
+        // Hacia abajo invierte el signo.
+        let mut b = AcumuladorRueda::nuevo();
+        assert_eq!(b.lineas(GDK_SCROLL_SMOOTH, 32.0, 16.0), -2);
+        // Deltas enormes o no finitos quedan acotados y no envenenan el acumulador.
+        let mut c = AcumuladorRueda::nuevo();
+        assert_eq!(c.lineas(GDK_SCROLL_SMOOTH, -1.0e9, 16.0), MAX_LINEAS_RUEDA);
+        assert_eq!(c.lineas(GDK_SCROLL_SMOOTH, f64::NAN, 16.0), 0);
+        assert_eq!(c.lineas(GDK_SCROLL_SMOOTH, f64::INFINITY, 16.0), 0);
+        // Discretos no dependen de la acumulación.
+        assert_eq!(c.lineas(GDK_SCROLL_UP, 0.0, 16.0), 3);
+        assert_eq!(c.lineas(GDK_SCROLL_DOWN, 0.0, 16.0), -3);
+    }
+
+    #[test]
+    fn rueda_suave_respeta_signo_con_direccion_gdk_falsa() {
+        let mut a = AcumuladorRueda::nuevo();
+        // GDK con GDK_SCROLL_SMOOTH: gdk_event_get_scroll_direction devuelve FALSE y
+        // escribe 0 (que coincide con GDK_SCROLL_UP). No debe tratarse como UP.
+        assert_eq!(lineas_evento_rueda(&mut a, false, GDK_SCROLL_UP, true, 32.0, 16.0), -2);
+        assert_eq!(lineas_evento_rueda(&mut a, false, GDK_SCROLL_DOWN, true, -32.0, 16.0), 2);
+        // Eventos discretos: mandan dirección verdadera y no los deltas.
+        assert_eq!(lineas_evento_rueda(&mut a, true, GDK_SCROLL_UP, false, 0.0, 16.0), 3);
+        assert_eq!(lineas_evento_rueda(&mut a, true, GDK_SCROLL_DOWN, false, 0.0, 16.0), -3);
+        // Sin ninguno de los dos datos, o con dirección horizontal, no se mueve.
+        assert_eq!(lineas_evento_rueda(&mut a, false, GDK_SCROLL_UP, false, 0.0, 16.0), 0);
+        assert_eq!(lineas_evento_rueda(&mut a, true, GDK_SCROLL_LEFT, false, 0.0, 16.0), 0);
+    }
+
+    #[test]
+    fn acumulador_pequenos_deltas_y_cambio_de_signo() {
+        // Deltas suaves pequeños hacia abajo se acumulan hasta completar una línea.
+        let mut abajo = AcumuladorRueda::nuevo();
+        assert_eq!(abajo.lineas(GDK_SCROLL_SMOOTH, 4.0, 16.0), 0);
+        assert_eq!(abajo.lineas(GDK_SCROLL_SMOOTH, 4.0, 16.0), 0);
+        assert_eq!(abajo.lineas(GDK_SCROLL_SMOOTH, 4.0, 16.0), 0);
+        assert_eq!(abajo.lineas(GDK_SCROLL_SMOOTH, 4.0, 16.0), -1);
+
+        // Cambio de signo con resto parcial grande: -31 px deja resto +15 tras una
+        // línea arriba; al invertir no debe quedar bloqueado por esos 15 px.
+        let mut rev = AcumuladorRueda::nuevo();
+        assert_eq!(rev.lineas(GDK_SCROLL_SMOOTH, -31.0, 16.0), 1);
+        assert_eq!(rev.lineas(GDK_SCROLL_SMOOTH, 10.0, 16.0), 0);
+        assert_eq!(rev.lineas(GDK_SCROLL_SMOOTH, 10.0, 16.0), -1);
+        // Y de nuevo arriba con resto parcial negativo: responde al completar celda.
+        assert_eq!(rev.lineas(GDK_SCROLL_SMOOTH, -10.0, 16.0), 0);
+        assert_eq!(rev.lineas(GDK_SCROLL_SMOOTH, -10.0, 16.0), 1);
+    }
+
+    #[test]
+    fn scrollback_limites_y_retorno_exacto() {
+        let alto = 16.0;
+        let max = 500usize;
+        let mut acc = AcumuladorRueda::nuevo();
+        let mut pos = 0usize;
+
+        // En la parte inferior, bajar no sale de 0.
+        let l = lineas_evento_rueda(&mut acc, false, GDK_SCROLL_UP, true, 16.0, alto);
+        assert_eq!(l, -1);
+        pos = mover_scroll(pos, l as i64, max);
+        assert_eq!(pos, 0);
+
+        // Subir con deltas pequeños (-4 px × 16 = 4 líneas) y bajar en bloques
+        // alternos, volviendo exactamente a la misma posición cada vez.
+        for _ in 0..16 {
+            let l = lineas_evento_rueda(&mut acc, false, GDK_SCROLL_UP, true, -4.0, alto);
+            pos = mover_scroll(pos, l as i64, max);
+        }
+        assert_eq!(pos, 4);
+        for _ in 0..4 {
+            for _ in 0..4 {
+                let l = lineas_evento_rueda(&mut acc, false, GDK_SCROLL_UP, true, 4.0, alto);
+                pos = mover_scroll(pos, l as i64, max);
+            }
+            assert_eq!(pos, 3);
+            for _ in 0..4 {
+                let l = lineas_evento_rueda(&mut acc, false, GDK_SCROLL_UP, true, -4.0, alto);
+                pos = mover_scroll(pos, l as i64, max);
+            }
+            assert_eq!(pos, 4);
+        }
+        // Bajar hasta el final devuelve exactamente el prompt (0).
+        for _ in 0..16 {
+            let l = lineas_evento_rueda(&mut acc, false, GDK_SCROLL_UP, true, 4.0, alto);
+            pos = mover_scroll(pos, l as i64, max);
+        }
+        assert_eq!(pos, 0);
+        // Límites superior e inferior explícitos.
+        assert_eq!(mover_scroll(499, 10, max), max);
+        assert_eq!(mover_scroll(1, -10, max), 0);
+        assert_eq!(mover_scroll(10, -3, max), 7);
+        assert_eq!(mover_scroll(10, 5, max), 15);
+    }
+
+    #[test]
+    fn secuencias_sgr_64_y_65() {
+        assert_eq!(codigo_boton_rueda(3), 64);
+        assert_eq!(codigo_boton_rueda(-3), 65);
+        assert_eq!(
+            reporte_raton(codigo_boton_rueda(3), 1, 2, false, true, 0),
+            b"\x1b[<64;1;2M"
+        );
+        assert_eq!(
+            reporte_raton(codigo_boton_rueda(-3), 1, 2, false, true, 0),
+            b"\x1b[<65;1;2M"
+        );
+    }
+
+    #[test]
+    fn rueda_fisica_en_unidades_gdk_no_en_pixeles() {
+        // Una muesca de rueda física/Wayland llega como delta_y ≈ ±1.5 unidades de
+        // scroll (no píxeles). Con UNIDAD_RUEDA_LINEA debe dar 3 líneas como el
+        // evento discreto, no exigir ~alto_celda eventos.
+        let mut a = AcumuladorRueda::nuevo();
+        assert_eq!(lineas_evento_rueda(&mut a, false, GDK_SCROLL_UP, true, 1.5, UNIDAD_RUEDA_LINEA), -3);
+        assert_eq!(lineas_evento_rueda(&mut a, false, GDK_SCROLL_UP, true, -1.5, UNIDAD_RUEDA_LINEA), 3);
+        // Deltas pequeños fraccionarios: 0.1 acumula hasta 0.5 = 1 línea, en ambos sentidos.
+        let mut b = AcumuladorRueda::nuevo();
+        for _ in 0..4 {
+            assert_eq!(lineas_evento_rueda(&mut b, false, GDK_SCROLL_UP, true, -0.1, UNIDAD_RUEDA_LINEA), 0);
+        }
+        assert_eq!(lineas_evento_rueda(&mut b, false, GDK_SCROLL_UP, true, -0.1, UNIDAD_RUEDA_LINEA), 1);
+        for _ in 0..4 {
+            assert_eq!(lineas_evento_rueda(&mut b, false, GDK_SCROLL_UP, true, 0.1, UNIDAD_RUEDA_LINEA), 0);
+        }
+        assert_eq!(lineas_evento_rueda(&mut b, false, GDK_SCROLL_UP, true, 0.1, UNIDAD_RUEDA_LINEA), -1);
+        // Cambio de dirección con resto parcial: no se queda frenado por el resto.
+        let mut c = AcumuladorRueda::nuevo();
+        assert_eq!(c.lineas(GDK_SCROLL_SMOOTH, -0.3, UNIDAD_RUEDA_LINEA), 0);
+        assert_eq!(c.lineas(GDK_SCROLL_SMOOTH, 0.5, UNIDAD_RUEDA_LINEA), -1);
+        assert_eq!(c.lineas(GDK_SCROLL_SMOOTH, -1.5, UNIDAD_RUEDA_LINEA), 3);
     }
 }

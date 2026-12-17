@@ -209,3 +209,267 @@ proceso hijo distinto y la CPU de `lucqa-term` no incluye la del generador.
   funcionalmente que sus ramas no cambian.
 - La restauración real de conversaciones Claude Code/OpenCode no se prueba con
   datos reales; solo fixtures temporales aislados.
+
+## Fase 2.1 — Pruebas de estrés de entrada, cola y regresiones
+
+### Pruebas automatizadas añadidas
+
+Ejecutar con los comandos obligatorios (`cargo test`, `cargo test --bin lucqa-term`).
+Las 10 pruebas nuevas son:
+
+- `pty::unix::linux_tests::escritura_no_bloqueante_con_buffer_lleno`: llena el
+  buffer del PTY con un hijo que no lee, comprueba que `try_write` devuelve 0 y no
+  bloquea en menos de 1 s.
+- `linux::salida::tests`: coalescencia de movimientos consecutivos, conservación de
+  pulsaciones/liberaciones entre movimientos, límite de bytes/eventos sin perder
+  `press`/`release`, devolución al frente de escritura parcial, movimiento parcial
+  que no se coalesce ni corrompe la secuencia, y movimiento no enviado que sí se
+  coalesce.
+- `linux::entrada::tests::acumulador_de_scroll_suave`: varios deltas suaves
+  pequeños producen una sola línea al completar el alto de celda, dirección
+  invertida, deltas enormes/`NaN`/infinitos acotados sin envenenar el acumulador, y
+  eventos discretos con su valor fijo.
+- `linux::entrada::tests::modos_de_movimiento_de_raton`: códigos de movimiento para
+  modos 0/1000/1002/1003 con y sin botón.
+- `linux::diagnostico::tests::informe_incluye_metricas_y_se_reinicia`: formato de
+  todas las métricas y reinicio de contadores por intervalo.
+
+Resultado esperado y verificado: `cargo test` = 27 pruebas de `lucqa` + 68 de
+`lucqa-term` = 95 superadas, 0 fallidas, 0 omitidas. Se conservan las 85 pruebas
+anteriores.
+
+### Diagnóstico opcional
+
+Activado solo con `LUCQA_GUI_DIAG=1` (ausente/`0`/`off` no imprime ni mide tiempos
+en los callbacks):
+
+```sh
+LUCQA_GUI_DIAG=1 GDK_BACKEND=x11 ./target/release/lucqa-term
+```
+
+Emite una línea por segundo por `stderr` con:
+
+- `mouse_recibidos/s`: eventos de botón/movimiento/rueda recibidos.
+- `eventos_pty/s`, `bytes_pty/s`: eventos y bytes escritos al PTY.
+- `repintados/s`: repintados Cairo realizados.
+- `cola`, `cola_max`, `descartados`: longitud actual/máxima de la cola de salida y
+  eventos descartados por sobrecarga en el intervalo.
+- `evento_medio_us`, `mutex_espera_ms`: tiempo medio de callback y espera acumulada
+  del mutex del VT en el intervalo.
+- `cpu%`, `rss_kb`, `pss_kb`, `hilos`, `fds`: lectura de `/proc/self/stat`,
+  `/proc/self/smaps_rollup`, `/proc/self/task` y `/proc/self/fd`.
+
+No debe quedar activado por defecto; sirve para comparar antes/después sin `strace`.
+
+### Estrés de ratón y cierre con hijo que no lee (X11/XWayland)
+
+Reproducción representativa de la regresión:
+
+```sh
+cat >/tmp/opencode/hold_no_read.py <<'PY'
+import os, sys, time, tty
+tty.setraw(0)
+sys.stdout.write('\x1b[?1003h\x1b[?1006hHOLD_READY\n')
+sys.stdout.flush()
+open('/tmp/opencode/hold-ready', 'w').write('1')
+time.sleep(float(sys.argv[1]))  # no lee: llena el buffer de entrada del PTY
+PY
+GDK_BACKEND=x11 LUCQA_GUI_DIAG=1 ./target/release/lucqa-term \
+  /usr/bin/python3 /tmp/opencode/hold_no_read.py 8 &
+# Esperar a que hyprctl -j clients liste el proceso; obtener geometría x,y,w,h.
+# Enfocar y mover/clickear dentro de la ventana con xdotool.
+```
+
+Generar una ráfaga de 6.000 `mousemove` dentro de la geometría real con una sola
+invocación de `xdotool` (o lotes repetidos), inyectar teclas/clic, y cerrar con
+`hyprctl dispatch 'hl.dsp.window.close()'`. Comprobar que el proceso sale en menos
+de ~0,1 s, sin esperar a que el hijo lea. Resultados observados:
+
+- Antes (HEAD de Fase 2): hilo principal en `wait_woken`, cierre 5,776 s tras la
+  ráfaga de 48.000 movimientos (hasta que el hijo leyó), CPU 6,07 %.
+- Después: cierre 0,031 s, CPU 78,61 % en saturación sintética (~24.000 eventos/s),
+  RSS 41.632 kB / PSS 17.436 kB, 11 hilos, 21–22 fds, cola máxima 2 (movimientos
+  coalescidos), 0 descartados.
+- Con 6.000 movimientos y espera de 3 s: antes 1,416 s, después 0,031 s.
+- Entrega con hijo que deja de leer 2,5 s y luego lee 1,2 s: 20.770 bytes recibidos,
+  `abc` presente y pulsación/liberación izquierda conservadas.
+
+### Modos de ratón
+
+Usar un hijo que active el modo, permanezca leyendo y vuelque los bytes recibidos a
+un archivo; inyectar movimientos y clic/arrastre con `xdotool`:
+
+- `1000` + `1006`: sin eventos de movimiento; 1 pulsación `<0;…M` y 1 liberación
+  `<0;…m` por clic izquierdo.
+- `1000` sin `1006`: eventos clásicos `\x1b[M` (2 por clic) y ningún SGR.
+- `1002` + `1006`: sin movimiento si no hay botón; con `mousedown 1` + movimientos
+  aparecen `<32;…M` de arrastre, más pulsación/liberación.
+- `1003` + `1006`: movimientos `<35;…M` sin botón pulsado, más pulsación/liberación.
+
+### Rueda, scrollback y TUIs
+
+- **Scrollback discreto:** hijo que imprime 120 líneas sin activar modo ratón;
+  capturar con `grim -g "$x,$y ${w}x${h}"`, enviar 3 clics de rueda 4 (arriba) y 3
+  de rueda 5 (abajo). En la verificación los hashes SHA-256 cambiaron al subir y
+  volvieron exactamente al inicial al bajar.
+- **Rueda en modo ratón bajo sobrecarga:** 1.200 clics arriba + 300 abajo con hijo
+  sin leer 2 s; se entregaron 49.511 bytes (`<64;` 3.600, `<65;` 900), cola máxima
+  2.615, 0 descartados, cierre 0,015 s. El binario anterior se bloqueó (>2 s) con
+  1.500 clics de rueda y cierre inmediato.
+- **Vim:** `vim -Nu NONE -c 'set mouse=a' -c 'set ttymouse=sgr' archivo`, ráfaga de
+  4.000 movimientos + 80 clics de rueda, `i`, texto, `Esc`, `:wq`. El archivo debe
+  contener el texto y el proceso salir con código 0 (verificado: `hola vim ok`,
+  cierre 0,164 s).
+- **Less:** `less` sobre 300 líneas, 150 clics de rueda + 2.000 movimientos, `q`;
+  salida con código 0 (verificado, cierre 0,015 s).
+
+### Límites de la verificación sintética
+
+- En Wayland nativo de este entorno `hyprctl dispatch hl.dsp.cursor.move ...` movió
+  el cursor pero no generó eventos GDK de ratón en la aplicación
+  (`mouse_recibidos/s=0`); `ydotool` no puede abrir `/dev/uinput` sin root/grupo
+  `input`. El estrés de puntero y modos se verificó en X11/XWayland; el teclado, el
+  diagnóstico y el cierre limpio sí se verificaron en Wayland nativo.
+- `xdotool`/XTest en X11/XWayland genera rueda discreta (botones 4/5), no deltas
+  suaves GDK. La acumulación de scroll suave está cubierta por pruebas unitarias;
+  queda pendiente probarla con touchpad físico o dispositivo de entrada real.
+- No se modificó Hyprland ni se instalaron paquetes; no se usó `sudo`.
+
+## Fase 2.2 — Rueda suave, dirección y regresiones
+
+### Pruebas automatizadas nuevas
+
+- `linux::entrada::tests::rueda_suave_respeta_signo_con_direccion_gdk_falsa`:
+  simula el contrato real de GDK (`get_scroll_direction` falso y salida 0 =
+  `GDK_SCROLL_UP`; deltas verdaderos) y exige que un `delta_y` positivo baje y
+  uno negativo suba, además de discretos y casos sin datos.
+- `linux::entrada::tests::acumulador_pequenos_deltas_y_cambio_de_signo`: deltas
+  pequeños positivos/negativos, cambio de signo con resto parcial grande y
+  vuelta a la dirección original sin bloqueo.
+- `linux::entrada::tests::scrollback_limites_y_retorno_exacto`: secuencia de
+  subida/bajada/alternancia que vuelve exactamente a 0 y clamping en los límites
+  superior/inferior.
+- `linux::entrada::tests::secuencias_sgr_64_y_65`: botones de rueda 64/65 y
+  bytes SGR generados.
+- `linux::salida::tests::rueda_bajo_saturacion_conserva_teclas`: cola acotada con
+  5.500 eventos de rueda más la tecla `abc`; sobreviven la tecla y rueda reciente
+  arriba/abajo, sin superar los límites.
+
+Ejecutar `cargo test` (resultado verificado: 27 `lucqa` + 73 `lucqa-term` = 100
+superadas, 0 fallidas).
+
+### Procedimiento de comprobación manual
+
+1. **Scrollback en Wayland nativo:**
+
+   ```sh
+   GDK_BACKEND=wayland LUCQA_GUI_DIAG=1 ./target/release/lucqa-term \
+     /usr/bin/fish --no-config -i
+   ```
+
+   Generar 500 líneas (p. ej. `seq 1 500`), subir con el touchpad/rueda suave,
+   bajar hasta volver al prompt y alternar rápido arriba/abajo. Repetir con
+   `GDK_BACKEND=x11` (XWayland) como prueba separada. Comprobar en
+   `LUCQA_GUI_DIAG=1` que `repintados/s` aumenta en ambas direcciones y que la
+   posición vuelve al prompt; no debe haber eventos de teclado perdidos.
+2. **Modos de ratón:** con un hijo que active `1000`, `1002`, `1003` y/o `1006`
+   (por ejemplo el `mode_probe.py` usado en las pruebas de sesión), verificar que
+   `1000` no informa movimiento, `1002` solo con botón, `1003` siempre, y que la
+   rueda suave genera `<64;…M` arriba y `<65;…M` abajo.
+3. **TUIs:** repetir vim con `set mouse=a`/`ttymouse=sgr`, `less` en pantalla
+   alternativa y OpenCode cuando haya configuración aislada; alternar rueda
+   arriba/abajo y comprobar que la pantalla responde en ambos sentidos.
+4. **Saturación:** con un hijo en modo `1003` que no lee durante unos segundos,
+   enviar una ráfaga de movimientos/rueda, teclas y cerrar la ventana; debe
+   responder al teclado y cerrar en décimas de segundo (no bloquearse).
+
+### Verificación Wayland nativa con puntero virtual
+
+En la Fase 2.2 se validó además el path real Wayland→GDK sin dispositivo físico
+usando el protocolo estándar `wlr-virtual-pointer-unstable-v1` de Hyprland y una
+sonda GTK3 mínima:
+
+- La sonda confirmó `GDK_SCROLL_SMOOTH` (`raw_dir=4`), `ret_dir=0`, `dir_out=0`,
+  `ret_deltas=1` y deltas `delta_y` negativos/positivos (`±1.5`, `±0.1`).
+- En Wayland nativo y en X11/XWayland, la rueda suave subió y bajó el scrollback
+  de 120 líneas cambiando el hash al subir y restaurándolo exactamente al bajar
+  y al alternar.
+- Los modos `1000`/`1002`/`1003`/`1006`, SGR 64/65 y el cierre bajo saturación
+  se comprobaron también en Wayland nativo con ese puntero virtual.
+
+No se requiere ni se añadió ninguna dependencia al repositorio para esta
+verificación (herramienta temporal de pruebas en `/tmp/opencode`). Queda
+pendiente la prueba con ratón/touchpad físico y natural scroll real, que no
+puede sustituirse por esta inyección sintética.
+
+## Fase 2.3 — Ratón físico, selección y portapapeles
+
+### Diagnóstico del ratón físico
+
+Activar solo durante la prueba (no se registra contenido ni teclas):
+
+```sh
+LUCQA_MOUSE_DIAG=1 GDK_BACKEND=wayland ./target/release/lucqa-term \
+  2>/tmp/lucqa-raton.log
+# o sin forzar backend, para que GDK elija Wayland/X11:
+LUCQA_MOUSE_DIAG=1 ./target/release/lucqa-term 2>/tmp/lucqa-raton.log
+```
+
+Cada evento de rueda escribe una línea `lucqa-term mouse-diag: backend=...
+evento=scroll gdk_type=31 tipo=SMOOTH|UP|DOWN ret_dir=... dir=... ret_deltas=...
+dx=... dy=... unidad_linea=0.500 resto=... lineas=... modo=... alt=...
+scroll=antes->despues eventos_pty=... bytes_pty=...`.
+
+Comprobaciones manuales recomendadas para el usuario:
+
+1. En Wayland nativo con Fish, generar 500 líneas (`seq 1 500`), subir y bajar
+   con la rueda física y con el touchpad hasta volver al prompt, alternar rápido
+   y repetir en XWayland (`GDK_BACKEND=x11`). En el log cada muesca de rueda debe
+   mostrar `dy` de magnitud ~1.5 y `lineas=±3`; el scroll debe cambiar en ambos
+   sentidos y volver exactamente al prompt.
+2. Con el touchpad, comprobar que `dy` es fraccionario pequeño, `resto` se acumula
+   entre eventos, `lineas` aparece al completar `0.5` unidades y no hay que mover
+   excesivamente la rueda. `GDK_BACKEND`/`backend` debe coincidir con el entorno.
+3. Probar selección: arrastrar en ambas direcciones, doble clic en palabras
+   (incluida una palabra CJK), triple clic en línea, seleccionar varias líneas y
+   sobre scrollback; arrastrar arriba/abajo fuera del área para ver auto-scroll;
+   `Ctrl+Shift+C`, `Ctrl+Shift+V`, botón central (PRIMARY) y menú contextual
+   (clic derecho) con Copiar/Pegar.
+4. Con Vim (`set mouse=a`/`set ttymouse=sgr`), Less y OpenCode: clic/arrastre/
+   rueda deben llegar a la TUI; `Shift`+arrastre debe seleccionar localmente y
+   `Ctrl+Shift+C` copiar sin enviar el arrastre a la aplicación. Pegar un texto
+   multilínea y uno grande (>256 KiB, por ejemplo 300 KB): no debe truncarse ni
+   bloquear la ventana.
+
+### Pruebas automatizadas añadidas (10)
+
+- `linux::entrada::tests::rueda_fisica_en_unidades_gdk_no_en_pixeles`: 1.5
+  unidades => 3 líneas, deltas ±0.1 acumulados, cambio de signo con resto.
+- `linux::seleccion::tests::{posiciones_y_bordes,seleccion_multilinea_y_espacios,
+  palabra_unicode_y_linea,seleccion_sobre_scrollback_y_resaltado,
+  pegado_multilinea_y_bracketed,menu_contextual_geometria,
+  seleccion_de_celdas_inclusiva_y_ancho}`: coordenadas, rangos, palabras/CJK,
+  scrollback, pegado bracketed/grande, geometría de menú y celdas inclusivas.
+- `linux::salida::tests::pegado_grande_no_se_trunca_ni_se_descarta`: un pegado
+  mayor que `MAX_BYTES` se conserva íntegro.
+- `linux::dibujo::tests::seleccion_resalta_fondo_y_menu_se_pinta`: pintado
+  offscreen del resaltado y del menú contextual.
+
+Resultado verificado: 27 `lucqa` + 83 `lucqa-term` = 110 superadas, 0 fallidas.
+
+### Verificación sintética y límites
+
+- El scroll suave Wayland se comprobó con `wlr-virtual-pointer-unstable-v1` y
+  una sonda GTK3: `ret_dir=0`, `ret_deltas=1`, `delta_y` ±1.5/±3/±4.5. La sonda
+  y el puntero virtual son herramientas temporales de prueba, no dependencias
+  del proyecto.
+- La selección y el portapapeles Wayland se verificaron entre dos instancias
+  reales de `lucqa-term` (A copia/PRIMARY, B pega); un helper GTK sin superficie
+  enfocada no recibe la selección Wayland, limitación del helper y no de la app.
+- Vim, Less y el modo TUI con captura de ratón/Shift se verificaron; la TUI de
+  OpenCode no abrió ventana con `HOME` temporal en el tiempo de prueba (el CLI
+  quedó en «Starting background server…»), por lo que queda pendiente de
+  validación manual.
+- La inyección virtual **no sustituye** la validación con ratón/touchpad físico:
+  queda pendiente que el usuario ejecute el comando de diagnóstico anterior y
+  confirme el comportamiento real.

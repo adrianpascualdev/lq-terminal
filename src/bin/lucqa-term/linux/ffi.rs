@@ -32,6 +32,10 @@ pub struct GdkDisplay {
     _private: [u8; 0],
 }
 #[repr(C)]
+pub struct GtkClipboard {
+    _private: [u8; 0],
+}
+#[repr(C)]
 pub struct GIOChannel {
     _private: [u8; 0],
 }
@@ -79,6 +83,8 @@ pub type GCallback = Option<unsafe extern "C" fn()>;
 pub type GSourceFunc = Option<unsafe extern "C" fn(*mut c_void) -> i32>;
 pub type GIOFunc = Option<unsafe extern "C" fn(*mut GIOChannel, c_int, *mut c_void) -> i32>;
 pub type GClosureNotify = Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>;
+pub type GtkClipboardTextReceivedFunc =
+    Option<unsafe extern "C" fn(*mut GtkClipboard, *const c_char, *mut c_void)>;
 
 pub const GTK_WINDOW_TOPLEVEL: c_int = 0;
 pub const GTK_TEXT_DIR_LTR: c_int = 0;
@@ -111,6 +117,12 @@ pub const GDK_SCROLL_DOWN: c_int = 1;
 pub const GDK_SCROLL_LEFT: c_int = 2;
 pub const GDK_SCROLL_RIGHT: c_int = 3;
 pub const GDK_SCROLL_SMOOTH: c_int = 4;
+
+pub const GDK_BUTTON_PRESS: c_int = 4;
+pub const GDK_2BUTTON_PRESS: c_int = 5;
+pub const GDK_3BUTTON_PRESS: c_int = 6;
+pub const GDK_BUTTON_RELEASE: c_int = 7;
+pub const GDK_SCROLL: c_int = 31;
 
 pub const G_IO_IN: c_int = 1;
 pub const G_IO_ERR: c_int = 8;
@@ -190,6 +202,14 @@ extern "C" {
         atributos: *mut *mut PangoAttrList,
         cursor: *mut c_int,
     );
+    pub fn gtk_clipboard_get(seleccion: *mut c_void) -> *mut GtkClipboard;
+    pub fn gtk_clipboard_set_text(clipboard: *mut GtkClipboard, texto: *const c_char, longitud: c_int);
+    pub fn gtk_clipboard_request_text(
+        clipboard: *mut GtkClipboard,
+        funcion: GtkClipboardTextReceivedFunc,
+        dato: *mut c_void,
+    );
+    pub fn gtk_clipboard_clear(clipboard: *mut GtkClipboard);
 }
 
 #[link(name = "gdk-3")]
@@ -197,6 +217,7 @@ extern "C" {
     pub fn gdk_display_get_default() -> *mut GdkDisplay;
     pub fn gdk_display_get_name(display: *mut GdkDisplay) -> *const c_char;
     pub fn gdk_set_program_class(clase: *const c_char);
+    pub fn gdk_event_get_event_type(evento: *mut GdkEvent) -> c_int;
     pub fn gdk_event_get_keyval(evento: *mut GdkEvent, keyval: *mut c_uint) -> i32;
     pub fn gdk_event_get_state(evento: *mut GdkEvent, estado: *mut u32) -> i32;
     pub fn gdk_event_get_coords(evento: *mut GdkEvent, x: *mut f64, y: *mut f64) -> i32;
@@ -204,6 +225,7 @@ extern "C" {
     pub fn gdk_event_get_scroll_direction(evento: *mut GdkEvent, direccion: *mut c_int) -> i32;
     pub fn gdk_event_get_scroll_deltas(evento: *mut GdkEvent, dx: *mut f64, dy: *mut f64) -> i32;
     pub fn gdk_keyval_to_unicode(keyval: c_uint) -> u32;
+    pub fn gdk_atom_intern_static_string(nombre: *const c_char) -> *mut c_void;
 }
 
 #[link(name = "glib-2.0")]
@@ -216,6 +238,7 @@ extern "C" {
     pub fn g_io_add_watch(canal: *mut GIOChannel, condicion: c_int, funcion: GIOFunc, dato: *mut c_void) -> c_uint;
     pub fn g_source_remove(etiqueta: c_uint) -> i32;
     pub fn g_timeout_add(intervalo: c_uint, funcion: GSourceFunc, dato: *mut c_void) -> c_uint;
+    pub fn g_idle_add(funcion: GSourceFunc, dato: *mut c_void) -> c_uint;
 }
 
 #[link(name = "gobject-2.0")]

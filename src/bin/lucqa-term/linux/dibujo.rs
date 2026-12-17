@@ -14,6 +14,11 @@ use std::collections::HashMap;
 pub const BG: u32 = 0x16161E;
 pub const FG: u32 = 0xC8D0F0;
 pub const CURSOR: u32 = 0xE8B86C;
+pub const SELECCION_BG: u32 = 0x3B4E7A;
+pub const MENU_BG: u32 = 0x24283B;
+pub const MENU_BORDE: u32 = 0x7AA2F7;
+pub const MENU_TEXTO: u32 = 0xE0E6FF;
+pub const MENU_TEXTO_INACTIVO: u32 = 0x565F89;
 pub const ANSI: [u32; 16] = [
     0x1F2030, 0xF7768E, 0x9ECE6A, 0xE0AF68, 0x7AA2F7, 0xBB9AF7, 0x7DCFFF, 0xA9B1D6, //
     0x545C7E, 0xFF8FA3, 0xB5E07F, 0xF0C27F, 0x91B4FF, 0xCBB0FF, 0x9EDBFF, 0xE0E6FF,
@@ -141,11 +146,24 @@ pub struct Vista {
     pub enfocada: bool,
     pub scroll: usize,
     pub preedit: String,
+    pub linea_arriba: u64,
+    pub seleccion: Option<((u64, usize), (u64, usize))>,
 }
 
 pub fn capturar_vista(term: &Term, scroll: usize, enfocada: bool, preedit: String) -> Vista {
+    capturar_vista_sel(term, scroll, enfocada, preedit, None)
+}
+
+pub fn capturar_vista_sel(
+    term: &Term,
+    scroll: usize,
+    enfocada: bool,
+    preedit: String,
+    seleccion: Option<((u64, usize), (u64, usize))>,
+) -> Vista {
     let scroll = scroll.min(term.scrollback.len());
     let top = term.scrollback.len() - scroll;
+    let linea_arriba = term.sb_base + top as u64;
     let mut filas = Vec::with_capacity(term.rows);
     for y in 0..term.rows {
         filas.push(term.line(top + y).cloned().unwrap_or_default());
@@ -161,6 +179,8 @@ pub fn capturar_vista(term: &Term, scroll: usize, enfocada: bool, preedit: Strin
         enfocada,
         scroll,
         preedit,
+        linea_arriba,
+        seleccion: seleccion.map(|(a, b)| super::seleccion::ordenar(a, b)),
     }
 }
 
@@ -312,6 +332,9 @@ pub unsafe fn dibujar(cr: *mut Cairo, _ancho: i32, _alto: i32, fuentes: &Fuentes
         let Some(fila) = vista.filas.get(y) else {
             continue;
         };
+        let seleccion_fila = vista
+            .seleccion
+            .and_then(|s| super::seleccion::seleccion_visible(s, vista.linea_arriba + y as u64, vista.cols));
         // Pasada 1: fondos, subrayado, iconos y powerline.
         for x in 0..vista.cols {
             let Some(cell) = fila.get(x) else {
@@ -323,7 +346,11 @@ pub unsafe fn dibujar(cr: *mut Cairo, _ancho: i32, _alto: i32, fuentes: &Fuentes
             let columnas = ancho_celda(cell.wide).max(1);
             let px = PAD + x as f64 * cw;
             let pw = ((PAD + (x + columnas) as f64 * cw) - px).max(1.0);
-            let (fg, bg) = colores_celda(cell, x, y, cursor, bloque);
+            let (fg, mut bg) = colores_celda(cell, x, y, cursor, bloque);
+            let seleccionada = seleccion_fila.is_some_and(|(a, b)| x >= a && x < b);
+            if seleccionada && !(bloque && cursor == Some((x, y))) {
+                bg = SELECCION_BG;
+            }
             if bg != BG {
                 rellenar_rect(cr, px, py, pw, ph, bg);
             }
@@ -453,6 +480,34 @@ pub unsafe fn dibujar(cr: *mut Cairo, _ancho: i32, _alto: i32, fuentes: &Fuentes
             pango_cairo_show_layout(cr, layout_ptr);
         }
     }
+}
+
+/// Dibuja el menú contextual (Copiar/Pegar) sobre el área ya pintada.
+pub unsafe fn dibujar_menu(cr: *mut Cairo, fuentes: &Fuentes, menu: &super::seleccion::MenuCtx, copiar_activo: bool) {
+    if cr.is_null() {
+        return;
+    }
+    for (i, texto) in ["Copiar", "Pegar"].iter().enumerate() {
+        let (x, y, w, h) = menu.rect_fila(i);
+        rellenar_rect(cr, x, y, w, h, MENU_BG);
+        let color = if i == 0 && !copiar_activo { MENU_TEXTO_INACTIVO } else { MENU_TEXTO };
+        fijar_color(cr, color);
+        cairo_set_line_width(cr, 1.0);
+        cairo_rectangle(cr, x + 0.5, y + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0));
+        cairo_stroke(cr);
+        let Some(layout) = LayoutPango::desde_cairo(cr) else {
+            continue;
+        };
+        pango_layout_set_font_description(layout.as_ptr(), fuentes.descripcion(false, false));
+        pango_layout_set_text(layout.as_ptr(), texto.as_ptr() as *const std::ffi::c_char, texto.len() as i32);
+        fijar_color(cr, color);
+        cairo_move_to(cr, x + 12.0, y + (h - fuentes.alto).max(0.0) / 2.0 + fuentes.desfase_base);
+        pango_cairo_show_layout(cr, layout.as_ptr());
+    }
+    fijar_color(cr, MENU_BORDE);
+    cairo_set_line_width(cr, 1.0);
+    cairo_rectangle(cr, menu.x + 0.5, menu.y + 0.5, (menu.ancho - 1.0).max(1.0), (menu.alto_fila * 2.0 - 1.0).max(1.0));
+    cairo_stroke(cr);
 }
 
 #[cfg(test)]
@@ -602,6 +657,61 @@ mod tests {
             }
             assert!(distinto, "el texto no se pintó en la superficie");
 
+            cairo_destroy(cr);
+            cairo_surface_destroy(superficie);
+        }
+    }
+
+    #[test]
+    fn seleccion_resalta_fondo_y_menu_se_pinta() {
+        unsafe {
+            let superficie = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 240, 80);
+            assert!(!superficie.is_null());
+            let cr = cairo_create(superficie);
+            assert!(!cr.is_null());
+            let contexto = pango_cairo_create_context(cr);
+            let fuentes = Fuentes::nuevas(contexto, 13.0).expect("fuentes");
+            g_object_unref(contexto as *mut std::ffi::c_void);
+            let mut term = Term::new(8, 2);
+            term.feed(b"hola mundo");
+            let sb = term.sb_base;
+            let vista = capturar_vista_sel(&term, 0, false, String::new(), Some(((sb, 0), (sb, 4))));
+            let mut iconos = Iconos::nuevos();
+            dibujar(cr, 240, 80, &fuentes, &vista, &mut iconos);
+            let menu = super::super::seleccion::MenuCtx::nuevo(10.0, 10.0, 220.0, 70.0);
+            dibujar_menu(cr, &fuentes, &menu, true);
+            cairo_surface_flush(superficie);
+            let datos = cairo_image_surface_get_data(superficie);
+            let stride = cairo_image_surface_get_stride(superficie) as usize;
+            let mut seleccionado = false;
+            let x0 = PAD as usize;
+            let y0 = PAD as usize;
+            for y in y0..(y0 + fuentes.alto as usize) {
+                for x in x0..(x0 + fuentes.ancho as usize * 4) {
+                    let p = datos.add(y * stride + x * 4);
+                    if *p == (SELECCION_BG & 0xFF) as u8
+                        && *p.add(1) == ((SELECCION_BG >> 8) & 0xFF) as u8
+                        && *p.add(2) == ((SELECCION_BG >> 16) & 0xFF) as u8
+                    {
+                        seleccionado = true;
+                    }
+                }
+            }
+            assert!(seleccionado, "la selección debe resaltar el fondo de las celdas");
+            // El menú se dibuja encima del fondo del terminal.
+            let mut hay_menu = false;
+            for y in 10..66usize {
+                for x in 10..160usize {
+                    let p = datos.add(y * stride + x * 4);
+                    if *p == (MENU_BG & 0xFF) as u8
+                        && *p.add(1) == ((MENU_BG >> 8) & 0xFF) as u8
+                        && *p.add(2) == ((MENU_BG >> 16) & 0xFF) as u8
+                    {
+                        hay_menu = true;
+                    }
+                }
+            }
+            assert!(hay_menu, "el menú contextual debe pintarse");
             cairo_destroy(cr);
             cairo_surface_destroy(superficie);
         }

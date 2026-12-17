@@ -47,7 +47,15 @@ const F_SETFD: i32 = 2;
 const FD_CLOEXEC: i32 = 1;
 const WNOHANG: i32 = 1;
 #[cfg(target_os = "linux")]
+const F_GETFL: i32 = 3;
+#[cfg(target_os = "linux")]
+const F_SETFL: i32 = 4;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(target_os = "linux")]
 const POLLIN: i16 = 0x001;
+#[cfg(target_os = "linux")]
+const POLLOUT: i16 = 0x004;
 #[cfg(target_os = "linux")]
 const POLLERR: i16 = 0x008;
 #[cfg(target_os = "linux")]
@@ -235,6 +243,23 @@ impl Pty {
             }
             return Err(e);
         }
+        // En Linux el maestro es no bloqueante: el hilo gráfico nunca puede quedarse
+        // esperando en write si el programa no consume la entrada; `write_all` conserva
+        // la semántica bloqueante esperando con poll(POLLOUT) para el lector y pruebas.
+        #[cfg(target_os = "linux")]
+        {
+            let flags = unsafe { fcntl(fd, F_GETFL) };
+            if flags < 0 || unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) } != 0 {
+                let e = io::Error::last_os_error();
+                unsafe {
+                    kill(pid, SIGKILL);
+                    let mut st = 0;
+                    waitpid(pid, &mut st, 0);
+                    close(fd);
+                }
+                return Err(e);
+            }
+        }
         #[cfg(target_os = "linux")]
         let start_time = start_time_of(pid);
         #[cfg(target_os = "linux")]
@@ -258,6 +283,11 @@ impl Pty {
                 if e.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
+                #[cfg(target_os = "linux")]
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    self.wait_writable(None)?;
+                    continue;
+                }
                 return Err(e);
             }
             if n == 0 {
@@ -266,6 +296,32 @@ impl Pty {
             off += n as usize;
         }
         Ok(())
+    }
+
+    /// Intento de escritura no bloqueante (Linux). `Ok(0)` significa que el buffer de
+    /// entrada del PTY está lleno y habrá que reintentar más tarde.
+    #[cfg(target_os = "linux")]
+    pub fn try_write(&self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = unsafe { write_fd(self.fd, data.as_ptr().cast::<c_void>(), data.len()) };
+            if n > 0 {
+                return Ok(n as usize);
+            }
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "no se pudo escribir en el PTY"));
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if e.kind() == io::ErrorKind::WouldBlock {
+                return Ok(0);
+            }
+            return Err(e);
+        }
     }
 
     /// Lee la salida de la shell; devuelve 0 cuando ya no hay nadie al otro lado (EIO).
@@ -287,6 +343,11 @@ impl Pty {
             if e.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
+            #[cfg(target_os = "linux")]
+            if e.kind() == io::ErrorKind::WouldBlock {
+                let _ = self.wait_readable(None)?;
+                continue;
+            }
             if e.raw_os_error() == Some(EIO) {
                 return Ok(0);
             }
@@ -294,15 +355,14 @@ impl Pty {
         }
     }
 
-    /// ¿Hay datos (o EOF) que leer en el maestro dentro de `timeout`?
     #[cfg(target_os = "linux")]
-    pub fn wait_readable(&self, timeout: Option<Duration>) -> io::Result<bool> {
+    fn esperar_evento(&self, evento: i16, timeout: Option<Duration>) -> io::Result<bool> {
         let ms = match timeout {
             Some(d) => d.as_millis().min(i32::MAX as u128) as i32,
             None => -1,
         };
         loop {
-            let mut p = PollFd { fd: self.fd, events: POLLIN, revents: 0 };
+            let mut p = PollFd { fd: self.fd, events: evento, revents: 0 };
             let r = unsafe { poll(&mut p, 1, ms) };
             if r < 0 {
                 let e = io::Error::last_os_error();
@@ -314,8 +374,19 @@ impl Pty {
             if r == 0 {
                 return Ok(false);
             }
-            return Ok(p.revents & (POLLIN | POLLHUP | POLLERR) != 0);
+            return Ok(p.revents & (evento | POLLHUP | POLLERR) != 0);
         }
+    }
+
+    /// ¿Hay datos (o EOF) que leer en el maestro dentro de `timeout`?
+    #[cfg(target_os = "linux")]
+    pub fn wait_readable(&self, timeout: Option<Duration>) -> io::Result<bool> {
+        self.esperar_evento(POLLIN, timeout)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_writable(&self, timeout: Option<Duration>) -> io::Result<bool> {
+        self.esperar_evento(POLLOUT, timeout)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
@@ -726,6 +797,30 @@ mod linux_tests {
         let _g = Guard(&p);
         let _ = read_all_eof(&p, Duration::from_secs(3));
         assert_eq!(p.wait_exit_timeout(Duration::from_secs(3)).unwrap(), Some(128 + 13));
+    }
+
+    #[test]
+    fn escritura_no_bloqueante_con_buffer_lleno() {
+        let env = test_env(&[]);
+        let argv = ["/bin/sh", "-c", "sleep 2"].map(String::from).to_vec();
+        let p = Pty::spawn_with_env(&argv, 80, 24, None, &env).unwrap();
+        let _g = Guard(&p);
+        let payload = vec![b'x'; 4096];
+        let t0 = Instant::now();
+        let mut total = 0usize;
+        let mut lleno = false;
+        for _ in 0..200 {
+            match p.try_write(&payload).unwrap() {
+                0 => {
+                    lleno = true;
+                    break;
+                }
+                n => total += n,
+            }
+        }
+        assert!(total > 0);
+        assert!(lleno, "el buffer de entrada del PTY debería llenarse sin lector");
+        assert!(t0.elapsed() < Duration::from_secs(1), "try_write no debe bloquear");
     }
 
     #[test]

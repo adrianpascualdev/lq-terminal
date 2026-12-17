@@ -5,10 +5,13 @@
 //! `vt.rs` y el hilo gráfico; `ffi` declara las bibliotecas del sistema. El modo
 //! `--test` sigue viviendo en `headless.rs` y no pasa por GTK.
 
+pub mod diagnostico;
 pub mod dibujo;
 pub mod entrada;
 pub mod ffi;
 pub mod fuentes;
+pub mod salida;
+pub mod seleccion;
 pub mod sesion;
 pub mod ventana;
 

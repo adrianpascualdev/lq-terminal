@@ -48,9 +48,12 @@ GObject** mediante FFI manual, sin crates:
 | `ffi.rs` | Tipos opacos, declaraciones FFI, `conectar` de señales, wrappers RAII de Pango/Cairo y decodificador PNG por stream de Cairo |
 | `fuentes.rs` | Selección de fuente (`LUCQA_FONT` o `monospace`), descripciones normal/negrita/cursiva, métricas fijas de celda y verificación de avance para agrupar runs ASCII |
 | `dibujo.rs` | Paleta ANSI/256/truecolor, atributos, fondo, texto, cursor, iconos PNG, powerline, preedit, captura de vista, detección de filas cambiadas y render con clip |
-| `entrada.rs` | Mapeo puro de teclas GDK y ratón a secuencias del PTY (funciones probables sin ventana) |
-| `sesion.rs` | Hilo lector PTY → `vt.rs`, respuestas al PTY, aviso al hilo principal mediante pipe no bloqueante y cierre acotado |
-| `ventana.rs` | Ventana GTK3, configuración de eventos, bucle GTK, callbacks seguros, IME, redibujado agrupado/filas, título y ciclo de vida |
+| `entrada.rs` | Mapeo puro de teclas GDK y ratón a secuencias del PTY (funciones probables sin ventana), códigos de movimiento y acumulador de rueda suave en unidades GDK |
+| `seleccion.rs` | Lógica pura de selección (celdas inclusivas, palabras/paths Unicode/CJK, línea, texto, scrollback, geometría del menú contextual y pegado con bracketed paste) |
+| `salida.rs` | Cola acotada de salida GUI→PTY, coalescencia de movimientos, conservación de parciales, descarte de movimientos/rueda bajo sobrecarga y protección de teclas/pegado |
+| `sesion.rs` | Hilo lector PTY → `vt.rs`, respuestas al PTY, escritura no bloqueante `try_escribir`, aviso al hilo principal mediante pipe no bloqueante y cierre acotado |
+| `diagnostico.rs` | Instrumentación opcional `LUCQA_GUI_DIAG=1` (contadores por segundo y métricas de `/proc`) |
+| `ventana.rs` | Ventana GTK3, configuración de eventos, bucle GTK, callbacks seguros, IME, cola de salida, redibujado agrupado/filas, título y ciclo de vida |
 
 Módulos compartidos reutilizados sin duplicar el motor: `vt.rs`, `width.rs`,
 `glyphs.rs`, `pty/unix.rs`, `procfs.rs`, `opts.rs`, `status.rs`, `session.rs` y
@@ -78,19 +81,24 @@ Módulos compartidos reutilizados sin duplicar el motor: `vt.rs`, `width.rs`,
 - No se invoca ninguna función GTK o GDK desde el hilo lector del PTY. El lector
   solo escribe bytes en el pipe del `Despertador`; el hilo principal recibe el
   aviso mediante un `GIOChannel` añadido con `g_io_add_watch`.
-- Al cerrar se eliminan las fuentes GLib (IO, timeout de sincronización y
-  timeout de repintado), se desconectan los handlers del IME, se limpia el
-  cliente GDK del IME, se termina/recoge el PTY, se une el lector y se liberan
-  IME/canal en `Drop`. Los callbacks pendientes no pueden tocar objetos ya
-  destruidos.
+- Al cerrar se eliminan las fuentes GLib (IO, timeout de sincronización,
+  timeout de repintado, reintento de cola y diagnóstico), se desconectan los
+  handlers del IME, se limpia el cliente GDK del IME, se vacía la cola, se
+  termina/recoge el PTY, se une el lector y se liberan IME/canal en `Drop`. Los
+  callbacks pendientes no pueden tocar objetos ya destruidos.
 
 ## Ciclo de vida y PTY
 
 - `ventana.rs` llama a `opts::load()` y prepara el entorno explícito del hijo
   antes de crear hilos; el PTY se crea con `Pty::spawn_with_env`.
 - El hilo lector usa `wait_readable(50 ms)` + `read_chunk`, alimenta `Term` bajo
-  su mutex, escribe las respuestas del VT (`t.replies`) y avisa al pipe. No
-  toca GTK.
+  su mutex, escribe las respuestas del VT (`t.replies`) con `write_all`
+  (bloqueante con `poll(POLLOUT)` sobre maestro no bloqueante) y avisa al pipe.
+  No toca GTK.
+- En Linux el maestro del PTY es `O_NONBLOCK`; el hilo gráfico nunca hace
+  escrituras bloqueantes: encola en `ColaSalida` acotada y drena con
+  `try_escribir`, con reintento GLib de 5 ms solo mientras haya pendientes. Una
+  secuencia parcialmente escrita se conserva al frente y no se coalesce.
 - La captura de la vista para dibujar clona solo las filas visibles bajo el
   mutex; el render ocurre después sin bloquear al lector.
 - Cuando la shell termina (EOF/EIO), el lector marca `eof` y avisa; el hilo
@@ -152,9 +160,25 @@ Módulos compartidos reutilizados sin duplicar el motor: `vt.rs`, `width.rs`,
   celda del cursor; la ubicación del cursor se comunica a GTK para la ventana
   de candidatos.
 - **Ratón:** botones 1/2/3 con modos 1000/1002/1003 y formato 1006 SGR o
-  clásico; rueda como botones 64/65 al programa si pidió ratón; arrastre con
-  botón; coordenadas 1-based calculadas desde la celda. En Fase 2 no hay
-  selección/copia/pegado ni arrastrar y soltar (Fase 3).
+  clásico; movimiento deduplicado por celda/modificadores/botón/modo y coalescido
+  en la cola; rueda como botones 64/65 al programa si pidió ratón, con deltas
+  suaves en unidades GDK acumulados a 0.5 unidades por línea (muesca ~1.5 => 3
+  líneas) y reinicio del resto al cambiar de signo; los retornos de
+  `gdk_event_get_scroll_direction`/`deltas` se comprueban porque los eventos
+  `GDK_SCROLL_SMOOTH` devuelven falso en el primero y dejan un 0 que coincide con
+  `GDK_SCROLL_UP`; arrastre con botón; coordenadas 1-based calculadas desde la
+  celda. Con una aplicación TUI capturando el ratón, `Shift` inicia selección
+  local en vez de enviar el evento.
+- **Selección y portapapeles:** clic+arrastre, multilínea, doble clic en
+  palabra/path y triple clic en línea; resaltado Cairo; selección absoluta sobre
+  scrollback con auto-scroll por timer de 40 ms solo en bordes durante arrastre;
+  `Ctrl+Shift+C/V`, botón central (PRIMARY con respaldo CLIPBOARD), menú
+  contextual propio y pegado bracketed. El portapapeles usa GTK3/GDK por FFI
+  con lectura asíncrona (`gtk_clipboard_request_text` + `g_idle_add`) y contexto
+  de vida `Arc<AtomicBool>`; no intervienen `wl-copy`/`xclip`. Los pegados
+  grandes se trocean en 32 KiB y se conservan íntegros en la cola. Diagnóstico
+  opcional de rueda con `LUCQA_MOUSE_DIAG=1`. En Fase 2.3 no hay pestañas
+  múltiples ni selección/copia/pegado de imágenes (fases posteriores).
 
 ## Ventana, tamaño y escalado
 

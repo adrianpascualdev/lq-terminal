@@ -254,3 +254,109 @@ mantienen salvo revisión explícita.
 - **Pendiente manual:** ratón físico Wayland, IME CJK real, escalado fraccional
   de GTK3, TUI de OpenCode con configuración aislada/credenciales del usuario,
   Xorg real y revisión subjetiva de fuentes; `htop` no está instalado.
+
+## D-029 — PTY maestro no bloqueante y cola acotada en el hilo gráfico (Fase 2.1)
+
+- **Decisión Linux:** el maestro del PTY se configura `O_NONBLOCK`;
+  `Pty::try_write` devuelve `Ok(0)` si el buffer está lleno. `Pty::write_all`
+  conserva la semántica bloqueante esperando `POLLOUT` con `poll` para el hilo
+  lector (respuestas VT) y las pruebas; `read_chunk` reintenta `WouldBlock`
+  esperando `POLLIN`. Las ramas macOS no cambian.
+- **Regla de la GUI:** ningún callback GTK escribe directamente al PTY. Todo sale
+  por `ColaSalida` acotada (256 KiB / 4096 eventos), drenada con `try_write` y un
+  timeout GLib de 5 ms solo mientras hay pendientes; se elimina al vaciar o cerrar.
+  Se coalescen movimientos consecutivos no parciales; una secuencia parcialmente
+  escrita nunca se sustituye. En sobrecarga se descartan primero movimientos/rueda
+  antiguos, conservando pulsaciones, liberaciones, teclas y foco.
+- **Ratón:** deduplicación por modo/celda/modificadores/botón; modo 1000 sin
+  movimiento, 1002 solo con botón, 1003 siempre; 1006 SGR y clásico preservados.
+- **Rueda suave:** acumular `delta_y` en píxeles por alto de celda, acotado a
+  ±20 líneas por evento, seguro ante valores no finitos; los eventos discretos
+  reinician el resto y mantienen ±3 líneas.
+- **Diagnóstico:** `LUCQA_GUI_DIAG=1` opcional (desactivado por defecto) con
+  contadores por segundo y `/proc`; sin `Instant::now` en callbacks cuando está
+  apagado.
+
+## D-030 — Alcance y límites de la verificación de Fase 2.1
+
+- **Decisión:** la regresión se prueba en X11/XWayland con ráfagas reales de
+  `xdotool`, hijo que no lee, bytes VT capturados, capturas de scrollback y TUIs
+  (`vim`, `less`), más pruebas unitarias puras de cola, modos y scroll suave. En
+  Wayland nativo se verifica arranque, teclado inyectado por Hyprland y cierre.
+- **Limitación registrada:** `hl.dsp.cursor.move` en este Hyprland movió el cursor
+  sin entregar eventos GDK de ratón a la app y `ydotool` no tiene acceso a
+  `/dev/uinput` sin root/grupo `input`; no se pudo inyectar puntero Wayland real.
+  Tampoco hay inyección sintética de scroll suave GDK sin dispositivo real. Queda
+  pendiente la prueba manual con ratón/touchpad físico en Wayland y scroll suave.
+- **Alcance:** no se inicia Fase 3 ni se cambian dependencias, configuración del
+  sistema/Hyprland, Windows o macOS.
+
+## D-031 — Rueda suave GDK: respetar retornos y reiniciar resto al invertir (Fase 2.2)
+
+- **Causa raíz:** `gdk_event_get_scroll_direction` devuelve `FALSE` para
+  `GDK_SCROLL_SMOOTH` y escribe `0` (`GDK_SCROLL_UP`). Ignorar el retorno convertía
+  todo evento suave en subida de 3 líneas e ignoraba `delta_y`.
+- **Decisión:** usar `direccion` solo si el getter devuelve verdadero y es
+  UP/DOWN; en caso contrario usar `delta_y` solo si
+  `gdk_event_get_scroll_deltas` devuelve verdadero. Si ninguno devuelve
+  verdadero, no mover. El acumulador de píxeles reinicia su resto parcial al
+  cambiar de signo para que invertir la dirección responda de inmediato; mantiene
+  el clamp de ±20 líneas/evento y la seguridad ante valores no finitos.
+- **Auxiliares puros:** `codigo_boton_rueda` (64/65) y `mover_scroll` con clamp
+  a `[0, maximo]`, usados por `ventana.rs` y cubiertos por pruebas. No se toca la
+  cola no bloqueante ni la escritura al PTY de Fases 2.1.
+
+## D-032 — Verificación nativa Wayland con puntero virtual (Fase 2.2)
+
+- **Decisión:** para validar el path Wayland→GDK sin dispositivo físico se usó
+  temporalmente un puntero virtual estándar `wlr-virtual-pointer-unstable-v1`
+  contra Hyprland y una sonda GTK3; no se añadió ninguna crate ni dependencia al
+  repositorio ni se modificó Hyprland. Los resultados separados de Wayland nativo
+  y X11/XWayland se documentan en `PROGRESS.md`/`TESTING.md`.
+- **Límite:** sigue pendiente la validación manual con ratón/touchpad físico
+  (deltas reales, natural scroll y gestos); la inyección sintética no sustituye
+  esa prueba. Windows/macOS no se ejecutaron y la rama macOS permanece intacta.
+
+## D-033 — Deltas suaves GDK en unidades de scroll (Fase 2.3)
+
+- **Causa raíz física:** `AcumuladorRueda` dividía `delta_y` por el alto de celda
+  asumiendo píxeles. GDK3/Wayland entrega deltas suaves en unidades de scroll
+  (una muesca ≈ 1.5; los frames pueden agrupar 3, 4.5…), por lo que una muesca
+  física no alcanzaba una línea y las ráfagas de puntero virtual ocultaban el
+  fallo.
+- **Decisión:** `UNIDAD_RUEDA_LINEA = 0.5` (muesca 1.5 => 3 líneas, igual que
+  discreto); deltas pequeños fraccionarios se acumulan; los discretos conservan
+  ±3 líneas; los cambios de signo reinician el resto; se siguen comprobando los
+  retornos de ambos getters GDK. No se invierte la dirección globalmente.
+
+## D-034 — Selección local y portapapeles GTK3 por FFI (Fase 2.3)
+
+- **Selección:** `linux/seleccion.rs` puro (celdas inclusivas, palabras Unicode/
+  CJK, línea, texto con `\n`, rangos visibles, menú, pegado). En `ventana.rs`:
+  clic+arrastre, doble/triple clic, resaltado Cairo, scrollback absoluto,
+  auto-scroll con timer GLib de 40 ms solo durante arrastre en borde, cancelación
+  y PRIMARY al finalizar.
+- **Portapapeles:** `gtk_clipboard_get/set_text/request_text` y átomos
+  `CLIPBOARD`/`PRIMARY` por FFI; sin `wl-copy`/`xclip`. Lecturas asíncronas
+  diferidas con `g_idle_add` y contexto `Arc<AtomicBool>` para no reentrar ni
+  acceder a `App` tras cerrar; copiar es síncrono local y no bloquea.
+- **Pegado:** normaliza saltos a `\r`, respeta espacios/Unicode, bracketed paste
+  `\x1b[200~…\x1b[201~`, botón central PRIMARY con respaldo CLIPBOARD y menú
+  contextual propio (clic derecho). Textos grandes se trocean en 32 KiB y la cola
+  protege las teclas/pegado sin truncar (`acotar` solo descarta movimiento/rueda y
+  se detiene si solo quedan eventos protegidos).
+- **Compatibilidad TUI:** modos 1000/1002/1003/1006 conservan clic/arrastre/rueda
+  SGR/clásico; `Shift`+clic/arrastre selecciona localmente; doble evento GDK no
+  duplica el press al programa; clic derecho normal va a la app y con `Shift`
+  abre el menú local.
+
+## D-035 — Diagnóstico y límites de validación de Fase 2.3
+
+- **Diagnóstico:** `LUCQA_MOUSE_DIAG=1` (además de `LUCQA_GUI_DIAG=1`) registra
+  por evento de rueda backend, tipo GDK, retornos/dirección/deltas, unidad,
+  resto, líneas, modo, pantalla alt, scroll antes/después y eventos/bytes PTY; no
+  registra teclas ni contenido. Desactivado por defecto.
+- **Límites:** la verificación con puntero virtual Wayland y sonda GTK3 no
+  sustituye la prueba con hardware físico; queda pendiente la validación del
+  usuario. OpenCode TUI con `HOME` temporal no abrió superficie en el tiempo de
+  prueba; Vim/Less/TUI simulada sí. No se inicia Fase 3 ni pestañas.

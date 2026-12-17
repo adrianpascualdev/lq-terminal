@@ -9,21 +9,119 @@
 //! El hilo lector del PTY no llama a GTK: solo escribe en el pipe del `Despertador`, y
 //! el `GIOChannel` avisa al hilo principal.
 
+use super::diagnostico::{Diagnostico, DiagRaton};
 use super::dibujo::{self, Iconos, MIN_COLS, MIN_ROWS, PAD};
 use super::entrada;
 use super::ffi::*;
 use super::fuentes::Fuentes;
+use super::salida::{ColaSalida, TipoSalida};
+use super::seleccion::{self, MenuCtx};
 use super::sesion::{Despertador, Sesion};
 use crate::opts;
 use std::cell::{Cell as StdCell, RefCell};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::env;
 
 thread_local! {
     static PENDIENTE_IM: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static PREEDIT_CAMBIADO: StdCell<bool> = const { StdCell::new(false) };
+}
+
+struct PeticionClipboard {
+    data: *mut c_void,
+    vivo: Arc<AtomicBool>,
+    respaldo: bool,
+}
+
+struct SolicitudPegado {
+    data: *mut c_void,
+    vivo: Arc<AtomicBool>,
+    primario: bool,
+}
+
+extern "C" fn idle_pegar_cb(user_data: *mut c_void) -> c_int {
+    if user_data.is_null() {
+        return 0;
+    }
+    let solicitud = unsafe { Box::from_raw(user_data as *mut SolicitudPegado) };
+    solicitar_portapapeles(solicitud.data, solicitud.vivo.clone(), solicitud.primario, solicitud.primario);
+    0
+}
+
+fn atomo_clipboard(nombre: &str) -> *mut c_void {
+    let Ok(c) = CString::new(nombre) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { gdk_atom_intern_static_string(c.as_ptr()) }
+}
+
+fn portapapeles(primario: bool) -> *mut GtkClipboard {
+    let atomo = atomo_clipboard(if primario { "PRIMARY" } else { "CLIPBOARD" });
+    if atomo.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { gtk_clipboard_get(atomo) }
+    }
+}
+
+/// Escribe texto en el portapapeles de GTK sin usar utilidades externas. Si el texto
+/// contiene NUL se elimina solo ese byte (GTK espera UTF-8 terminado en NUL).
+fn portapapeles_copiar(texto: &str, primario: bool) {
+    let cb = portapapeles(primario);
+    if cb.is_null() {
+        return;
+    }
+    let limpio = texto.replace('\0', "");
+    let Ok(c) = CString::new(limpio) else {
+        return;
+    };
+    unsafe { gtk_clipboard_set_text(cb, c.as_ptr(), c.as_bytes().len().min(i32::MAX as usize) as c_int) };
+}
+
+fn solicitar_portapapeles(data: *mut c_void, vivo: Arc<AtomicBool>, primario: bool, respaldo: bool) {
+    if data.is_null() || !vivo.load(Ordering::Acquire) {
+        return;
+    }
+    let cb = portapapeles(primario);
+    if cb.is_null() {
+        if primario && respaldo {
+            solicitar_portapapeles(data, vivo, false, false);
+        }
+        return;
+    }
+    let ctx = Arc::new(PeticionClipboard { data, vivo, respaldo: primario && respaldo });
+    let ptr = Arc::into_raw(ctx) as *mut c_void;
+    unsafe { gtk_clipboard_request_text(cb, Some(clipboard_texto_cb), ptr) };
+}
+
+extern "C" fn clipboard_texto_cb(_clipboard: *mut GtkClipboard, texto: *const c_char, user_data: *mut c_void) {
+    if user_data.is_null() {
+        return;
+    }
+    let ctx = unsafe { Arc::from_raw(user_data as *const PeticionClipboard) };
+    if !ctx.vivo.load(Ordering::Acquire) || ctx.data.is_null() {
+        return;
+    }
+    let recibido = if texto.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(texto) }.to_string_lossy().into_owned()
+    };
+    if recibido.is_empty() {
+        if ctx.respaldo {
+            solicitar_portapapeles(ctx.data, ctx.vivo.clone(), false, false);
+        }
+        return;
+    }
+    let celda = unsafe { &*(ctx.data as *const RefCell<App>) };
+    if let Ok(mut app) = celda.try_borrow_mut() {
+        if !app.cerrada {
+            app.pegar_texto(&recibido);
+        }
+    }
 }
 
 struct App {
@@ -38,6 +136,20 @@ struct App {
     io_source: u32,
     sync_source: u32,
     redraw_source: u32,
+    flush_source: u32,
+    cola: ColaSalida,
+    ultimo_movimiento: Option<(u16, usize, usize, u8, Option<u8>)>,
+    rueda: entrada::AcumuladorRueda,
+    diag: Option<Diagnostico>,
+    diag_source: u32,
+    diag_raton: Option<DiagRaton>,
+    seleccion: Option<(seleccion::Pos, seleccion::Pos)>,
+    seleccion_ancla: Option<seleccion::Pos>,
+    seleccionando: bool,
+    ultimo_puntero: Option<(f64, f64)>,
+    scroll_sel_source: u32,
+    menu_ctx: Option<MenuCtx>,
+    clipboard_vivo: Arc<AtomicBool>,
     im_commit_id: usize,
     im_preedit_id: usize,
     canal: *mut GIOChannel,
@@ -75,11 +187,13 @@ impl App {
         if self.cerrada || self.area.is_null() {
             return;
         }
+        let t0 = self.medir_inicio();
         let vista = {
             let t = self.sesion.term();
             let s = self.scroll.min(t.scrollback.len());
-            dibujo::capturar_vista(&t, s, self.enfocada, self.preedit.clone())
+            dibujo::capturar_vista_sel(&t, s, self.enfocada, self.preedit.clone(), self.seleccion)
         };
+        self.anotar_mutex(t0);
         let cursor_actual = (vista.scroll == 0
             && vista.cursor_visible
             && vista.cursor_col < vista.cols
@@ -126,9 +240,94 @@ impl App {
         if datos.is_empty() {
             return;
         }
-        if self.sesion.escribir(datos).is_ok() {
-            self.scroll = 0;
-            self.programar_redibujo(self.data);
+        self.scroll = 0;
+        self.seleccion = None;
+        self.seleccion_ancla = None;
+        self.seleccionando = false;
+        self.cancelar_auto_scroll();
+        self.encolar_pty(TipoSalida::Tecla, datos.to_vec());
+        self.programar_redibujo(self.data);
+    }
+
+    fn encolar_pty(&mut self, tipo: TipoSalida, datos: Vec<u8>) {
+        if self.cerrada || datos.is_empty() {
+            return;
+        }
+        self.cola.encolar(tipo, datos);
+        if let Some(d) = self.diag.as_mut() {
+            d.observar_cola(self.cola.longitud());
+        }
+        self.drenar_cola_pty();
+    }
+
+    fn medir_inicio(&self) -> Option<Instant> {
+        self.diag.as_ref().map(|_| Instant::now())
+    }
+
+    fn anotar_mutex(&mut self, inicio: Option<Instant>) {
+        if let (Some(d), Some(t0)) = (self.diag.as_mut(), inicio) {
+            d.tiempo_mutex(t0.elapsed());
+        }
+    }
+
+    fn informar_diag(&mut self) {
+        let (longitud, descartados) = (self.cola.longitud(), self.cola.descartados);
+        if let Some(d) = self.diag.as_mut() {
+            let linea = d.informe(longitud, descartados);
+            eprintln!("{linea}");
+        }
+    }
+
+    /// Vacía la cola con escrituras no bloqueantes. Si el PTY está lleno se conserva el
+    /// resto y se programa un reintento (solo mientras haya pendientes); el hilo gráfico
+    /// nunca queda esperando en write.
+    fn drenar_cola_pty(&mut self) {
+        if self.cerrada {
+            self.cola.vaciar();
+            return;
+        }
+        let mut cerrar_cola = false;
+        while let Some(mut evento) = self.cola.pop_frente() {
+            let longitud = evento.datos.len();
+            let mut off = 0usize;
+            while off < evento.datos.len() {
+                match self.sesion.try_escribir(&evento.datos[off..]) {
+                    Ok(0) => break,
+                    Ok(n) => off += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        // PTY cerrado o roto: no reintentar en bucle; el lector marcará
+                        // EOF y la ventana se cerrará por el camino normal.
+                        cerrar_cola = true;
+                        break;
+                    }
+                }
+            }
+            if cerrar_cola {
+                break;
+            }
+            if off < evento.datos.len() {
+                let parcial = off > 0;
+                evento.datos.drain(..off);
+                self.cola.devolver_frente(evento, parcial);
+                break;
+            } else if let Some(d) = self.diag.as_mut() {
+                d.evento_pty(longitud);
+            }
+        }
+        if cerrar_cola {
+            self.cola.vaciar();
+        }
+        if let Some(d) = self.diag.as_mut() {
+            d.observar_cola(self.cola.longitud());
+        }
+        if self.cola.esta_vacia() {
+            if self.flush_source != 0 {
+                unsafe { g_source_remove(self.flush_source) };
+                self.flush_source = 0;
+            }
+        } else if self.flush_source == 0 && !self.cerrada {
+            self.flush_source = unsafe { g_timeout_add(5, Some(timeout_flush_cb), self.data) };
         }
     }
 
@@ -194,12 +393,155 @@ impl App {
     }
 
     fn scroll_by(&mut self, lineas: i64) {
-        let max = self.sesion.term().scrollback.len() as i64;
-        let nuevo = (self.scroll as i64 + lineas).clamp(0, max) as usize;
+        let max = self.sesion.term().scrollback.len();
+        let nuevo = entrada::mover_scroll(self.scroll, lineas, max);
         if nuevo != self.scroll {
             self.scroll = nuevo;
             self.redibujar();
         }
+    }
+
+    fn pos_seleccion(&self, x: f64, y: f64) -> seleccion::Pos {
+        let t = self.sesion.term();
+        seleccion::pos_desde_pixel(
+            &t,
+            self.scroll,
+            x,
+            y,
+            self.fuentes.ancho,
+            self.fuentes.alto,
+            self.cols,
+            self.rows,
+        )
+    }
+
+    fn cancelar_auto_scroll(&mut self) {
+        if self.scroll_sel_source != 0 {
+            unsafe { g_source_remove(self.scroll_sel_source) };
+            self.scroll_sel_source = 0;
+        }
+    }
+
+    fn publicar_primaria(&mut self) {
+        let Some(sel) = self.seleccion else {
+            return;
+        };
+        let texto = {
+            let t = self.sesion.term();
+            seleccion::texto(&t, sel)
+        };
+        if let Some(texto) = texto {
+            portapapeles_copiar(&texto, true);
+        }
+    }
+
+    fn copiar(&mut self) {
+        let Some(sel) = self.seleccion else {
+            return;
+        };
+        let texto = {
+            let t = self.sesion.term();
+            seleccion::texto(&t, sel)
+        };
+        if let Some(texto) = texto {
+            if !texto.is_empty() {
+                portapapeles_copiar(&texto, false);
+            }
+        }
+        self.redibujar();
+    }
+
+    fn pegar(&mut self, primario: bool) {
+        if self.cerrada || self.data.is_null() {
+            return;
+        }
+        // Diferir la petición a un idle de GLib evita reentrar en App si GTK responde
+        // de forma síncrona cuando el portapapeles es propiedad de esta misma ventana.
+        let solicitud = Box::new(SolicitudPegado {
+            data: self.data,
+            vivo: self.clipboard_vivo.clone(),
+            primario,
+        });
+        unsafe {
+            g_idle_add(Some(idle_pegar_cb), Box::into_raw(solicitud) as *mut c_void);
+        }
+    }
+
+    fn pegar_texto(&mut self, texto: &str) {
+        if texto.is_empty() || self.cerrada {
+            return;
+        }
+        let bracketed = self.sesion.term().bracketed_paste;
+        let bytes = seleccion::texto_a_pegar(texto, bracketed);
+        self.scroll = 0;
+        self.seleccion = None;
+        self.seleccion_ancla = None;
+        self.seleccionando = false;
+        self.cancelar_auto_scroll();
+        // Trozos explícitos: la cola protege las teclas/pegado frente a descartes de
+        // movimiento/rueda y se drena de forma no bloqueante; no se trunca nada.
+        for trozo in bytes.chunks(32 * 1024) {
+            self.encolar_pty(TipoSalida::Tecla, trozo.to_vec());
+        }
+        self.programar_redibujo(self.data);
+    }
+
+    fn actualizar_auto_scroll(&mut self) {
+        if !self.seleccionando || self.cerrada {
+            self.cancelar_auto_scroll();
+            return;
+        }
+        let en_borde = self.ultimo_puntero.is_some_and(|(_, y)| {
+            let alto = unsafe { gtk_widget_get_allocated_height(self.area) } as f64;
+            y < PAD || y > alto - PAD
+        });
+        if en_borde && self.scroll_sel_source == 0 {
+            self.scroll_sel_source = unsafe { g_timeout_add(40, Some(timeout_sel_scroll_cb), self.data) };
+        } else if !en_borde {
+            self.cancelar_auto_scroll();
+        }
+    }
+
+    fn paso_auto_scroll(&mut self) -> bool {
+        if !self.seleccionando || self.cerrada {
+            return false;
+        }
+        let Some((x, y)) = self.ultimo_puntero else {
+            return false;
+        };
+        let alto = unsafe { gtk_widget_get_allocated_height(self.area) } as f64;
+        let lineas = if y < PAD {
+            1
+        } else if y > alto - PAD {
+            -1
+        } else {
+            return false;
+        };
+        self.scroll_by(lineas);
+        if let Some(ancla) = self.seleccion_ancla {
+            let pos = self.pos_seleccion(x, y);
+            let nueva = Some(seleccion::seleccion_de_celdas(ancla, pos));
+            if self.seleccion != nueva {
+                self.seleccion = nueva;
+                self.redibujar();
+            }
+        }
+        true
+    }
+
+    fn finalizar_seleccion(&mut self) {
+        self.seleccionando = false;
+        self.cancelar_auto_scroll();
+        if let Some((a, b)) = self.seleccion {
+            let (a, b) = seleccion::ordenar(a, b);
+            if a == b {
+                self.seleccion = None;
+            } else {
+                self.seleccion = Some((a, b));
+                self.publicar_primaria();
+            }
+        }
+        self.redibujar();
     }
 
     fn programar_redibujo(&mut self, data: *mut c_void) {
@@ -290,9 +632,13 @@ impl App {
             }
         }
         self.procesar_im_pendiente();
+        if !enfocada {
+            self.seleccionando = false;
+            self.cancelar_auto_scroll();
+        }
         if self.sesion.term().focus_events {
-            let sec = if enfocada { b"\x1b[I" } else { b"\x1b[O" };
-            let _ = self.sesion.escribir(sec);
+            let sec: &[u8] = if enfocada { b"\x1b[I" } else { b"\x1b[O" };
+            self.encolar_pty(TipoSalida::Foco, sec.to_vec());
         }
         self.redibujar();
     }
@@ -311,6 +657,29 @@ impl App {
             return false;
         }
         let (shift, ctrl, alt) = entrada::modificadores(estado);
+        if self.menu_ctx.is_some() {
+            if keyval == GDK_KEY_ESCAPE {
+                self.menu_ctx = None;
+                self.redibujar();
+                return true;
+            }
+            self.menu_ctx = None;
+            self.redibujar();
+        }
+        if ctrl && shift && !alt {
+            let letra = char::from_u32(unsafe { gdk_keyval_to_unicode(keyval) }).map(|c| c.to_ascii_lowercase());
+            match letra {
+                Some('c') => {
+                    self.copiar();
+                    return true;
+                }
+                Some('v') => {
+                    self.pegar(false);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if shift && !ctrl && !alt && matches!(keyval, GDK_KEY_PAGE_UP | GDK_KEY_PAGE_DOWN) {
             let pagina = self.rows.saturating_sub(1) as i64;
             self.scroll_by(if keyval == GDK_KEY_PAGE_UP { pagina } else { -pagina });
@@ -334,11 +703,13 @@ impl App {
         false
     }
 
-    fn reportar_raton(&mut self, boton: u8, col: usize, fila: usize, soltar: bool, estado: u32, rueda: bool) -> bool {
+    fn reportar_raton(&mut self, boton: u8, col: usize, fila: usize, soltar: bool, estado: u32, rueda: bool, tipo: TipoSalida) -> bool {
+        let t0 = self.medir_inicio();
         let (modo, sgr, cols, rows) = {
             let t = self.sesion.term();
             (t.mouse, t.mouse_sgr, t.cols, t.rows)
         };
+        self.anotar_mutex(t0);
         if modo == 0 || cols == 0 || rows == 0 {
             return false;
         }
@@ -360,12 +731,16 @@ impl App {
             sgr,
             entrada::modificadores_raton(estado),
         );
-        self.sesion.escribir(&bytes).is_ok()
+        self.encolar_pty(tipo, bytes);
+        true
     }
 
     fn boton(&mut self, event: *mut GdkEvent, pulsar: bool) -> bool {
         if event.is_null() || self.cerrada {
             return false;
+        }
+        if let Some(d) = self.diag.as_mut() {
+            d.evento_mouse();
         }
         let mut x = 0.0;
         let mut y = 0.0;
@@ -383,20 +758,123 @@ impl App {
             3 => 2,
             _ => return false,
         };
-        let (col, fila) = dibujo::celda_desde_pixel(x, y, self.fuentes.ancho, self.fuentes.alto, self.cols, self.rows);
-        if pulsar {
-            self.mouse_btn = Some(code);
-            let _ = self.reportar_raton(code, col, fila, false, estado, false);
-        } else {
-            let b = self.mouse_btn.take().unwrap_or(code);
-            let _ = self.reportar_raton(b, col, fila, true, estado, false);
+        if let Some(menu) = self.menu_ctx {
+            if pulsar {
+                if menu.copiar(x, y) && self.seleccion.is_some() {
+                    self.menu_ctx = None;
+                    self.copiar();
+                    return true;
+                }
+                if menu.pegar(x, y) {
+                    self.menu_ctx = None;
+                    self.redibujar();
+                    self.pegar(false);
+                    return true;
+                }
+                self.menu_ctx = None;
+                self.redibujar();
+            }
+            return true;
         }
-        true
+        let tipo_evento = unsafe { gdk_event_get_event_type(event) };
+        let clicks = match tipo_evento {
+            GDK_3BUTTON_PRESS => 3usize,
+            GDK_2BUTTON_PRESS => 2,
+            _ => 1,
+        };
+        let (col, fila) = dibujo::celda_desde_pixel(x, y, self.fuentes.ancho, self.fuentes.alto, self.cols, self.rows);
+        let shift = estado & GDK_SHIFT_MASK != 0;
+        let modo = self.sesion.term().mouse;
+        self.ultimo_movimiento = None;
+        if pulsar {
+            // Si el programa capturó el ratón (modo 1000/1002/1003) y no se mantiene
+            // Mayús, el evento es suyo. Con Mayús se selecciona localmente.
+            if modo != 0 && !shift {
+                // GTK envía GDK_BUTTON_PRESS y luego GDK_2BUTTON_PRESS/3BUTTON_PRESS
+                // para el mismo clic; al programa solo se le cuenta una pulsación.
+                if self.mouse_btn.is_some() && matches!(tipo_evento, GDK_2BUTTON_PRESS | GDK_3BUTTON_PRESS) {
+                    return true;
+                }
+                if self.reportar_raton(code, col, fila, false, estado, false, TipoSalida::Boton) {
+                    self.mouse_btn = Some(code);
+                    return true;
+                }
+            }
+            match boton {
+                1 => {
+                    let pos = self.pos_seleccion(x, y);
+                    self.ultimo_puntero = Some((x, y));
+                    self.cancelar_auto_scroll();
+                    match clicks {
+                        2 => {
+                            let palabra = {
+                                let t = self.sesion.term();
+                                seleccion::palabra_en(&t, pos)
+                            };
+                            self.seleccion = palabra;
+                            self.seleccion_ancla = None;
+                            self.seleccionando = false;
+                            if self.seleccion.is_some() {
+                                self.publicar_primaria();
+                            }
+                            self.redibujar();
+                        }
+                        3 => {
+                            let linea = {
+                                let t = self.sesion.term();
+                                seleccion::linea_en(&t, pos)
+                            };
+                            self.seleccion = linea;
+                            self.seleccion_ancla = None;
+                            self.seleccionando = false;
+                            if self.seleccion.is_some() {
+                                self.publicar_primaria();
+                            }
+                            self.redibujar();
+                        }
+                        _ => {
+                            self.seleccion_ancla = Some(pos);
+                            self.seleccion = Some((pos, pos));
+                            self.seleccionando = true;
+                            self.actualizar_auto_scroll();
+                            self.redibujar();
+                        }
+                    }
+                    true
+                }
+                2 => {
+                    self.cancelar_auto_scroll();
+                    self.pegar(true);
+                    true
+                }
+                3 => {
+                    let ancho = unsafe { gtk_widget_get_allocated_width(self.area) } as f64;
+                    let alto = unsafe { gtk_widget_get_allocated_height(self.area) } as f64;
+                    self.menu_ctx = Some(MenuCtx::nuevo(x, y, ancho, alto));
+                    self.redibujar();
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            if self.seleccionando {
+                self.finalizar_seleccion();
+                return true;
+            }
+            if let Some(b) = self.mouse_btn.take() {
+                let _ = self.reportar_raton(b, col, fila, true, estado, false, TipoSalida::Boton);
+                return true;
+            }
+            true
+        }
     }
 
     fn movimiento(&mut self, event: *mut GdkEvent) -> bool {
         if event.is_null() || self.cerrada {
             return false;
+        }
+        if let Some(d) = self.diag.as_mut() {
+            d.evento_mouse();
         }
         let mut x = 0.0;
         let mut y = 0.0;
@@ -405,17 +883,52 @@ impl App {
             return false;
         }
         unsafe { gdk_event_get_state(event, &mut estado) };
-        let (col, fila) = dibujo::celda_desde_pixel(x, y, self.fuentes.ancho, self.fuentes.alto, self.cols, self.rows);
-        if let Some(b) = self.mouse_btn {
-            return self.reportar_raton(32 + b, col, fila, false, estado, false);
+        if self.menu_ctx.is_some() {
+            return true;
         }
-        let modo = self.sesion.term().mouse;
-        modo == 1003 && self.reportar_raton(35, col, fila, false, estado, false)
+        if self.seleccionando {
+            self.ultimo_puntero = Some((x, y));
+            if let Some(ancla) = self.seleccion_ancla {
+                let pos = self.pos_seleccion(x, y);
+                let nueva = Some(seleccion::seleccion_de_celdas(ancla, pos));
+                if self.seleccion != nueva {
+                    self.seleccion = nueva;
+                    self.redibujar();
+                }
+            }
+            self.actualizar_auto_scroll();
+            return true;
+        }
+        let t0 = self.medir_inicio();
+        let (modo, cols, rows) = {
+            let t = self.sesion.term();
+            (t.mouse, t.cols, t.rows)
+        };
+        self.anotar_mutex(t0);
+        if modo == 0 || cols == 0 || rows == 0 {
+            return false;
+        }
+        let Some(boton) = entrada::codigo_movimiento(modo, self.mouse_btn) else {
+            return false;
+        };
+        let (col, fila) = dibujo::celda_desde_pixel(x, y, self.fuentes.ancho, self.fuentes.alto, cols, rows);
+        // El protocolo de ratón de terminal identifica celdas; mover el puntero dentro
+        // de la misma celda con los mismos modificadores no aporta información nueva.
+        let mods = entrada::modificadores_raton(estado);
+        let clave = (modo, col, fila, mods, self.mouse_btn);
+        if self.ultimo_movimiento == Some(clave) {
+            return true;
+        }
+        self.ultimo_movimiento = Some(clave);
+        self.reportar_raton(boton, col, fila, false, estado, false, TipoSalida::Movimiento)
     }
 
     fn rueda(&mut self, event: *mut GdkEvent) -> bool {
         if event.is_null() || self.cerrada {
             return false;
+        }
+        if let Some(d) = self.diag.as_mut() {
+            d.evento_mouse();
         }
         let mut x = 0.0;
         let mut y = 0.0;
@@ -427,47 +940,117 @@ impl App {
             return false;
         }
         unsafe { gdk_event_get_state(event, &mut estado) };
-        unsafe { gdk_event_get_scroll_direction(event, &mut direccion) };
-        unsafe { gdk_event_get_scroll_deltas(event, &mut dx, &mut dy) };
-        let lineas = entrada::lineas_rueda(direccion, dy);
-        if lineas == 0 {
-            return false;
-        }
-        let (modo, en_alt) = {
+        let gdk_tipo = unsafe { gdk_event_get_event_type(event) };
+        let tiene_direccion = unsafe { gdk_event_get_scroll_direction(event, &mut direccion) } != 0;
+        let tiene_deltas = unsafe { gdk_event_get_scroll_deltas(event, &mut dx, &mut dy) } != 0;
+        let lineas = entrada::lineas_evento_rueda(
+            &mut self.rueda,
+            tiene_direccion,
+            direccion,
+            tiene_deltas,
+            dy,
+            entrada::UNIDAD_RUEDA_LINEA,
+        );
+        let t0 = self.medir_inicio();
+        let (modo, en_alt, sgr, cols, rows) = {
             let t = self.sesion.term();
-            (t.mouse, t.in_alt())
+            (t.mouse, t.in_alt(), t.mouse_sgr, t.cols, t.rows)
         };
-        let (col, fila) = dibujo::celda_desde_pixel(x, y, self.fuentes.ancho, self.fuentes.alto, self.cols, self.rows);
-        if modo != 0 {
-            let code = if lineas > 0 { 64 } else { 65 };
-            for _ in 0..lineas.unsigned_abs() {
-                if !self.reportar_raton(code, col, fila, false, estado, true) {
-                    break;
+        self.anotar_mutex(t0);
+        let antes = self.scroll;
+        let mut eventos_pty = 0usize;
+        let mut bytes_pty = 0usize;
+        let mut movido = false;
+        if lineas != 0 {
+            let (col, fila) = dibujo::celda_desde_pixel(x, y, self.fuentes.ancho, self.fuentes.alto, cols, rows);
+            if modo != 0 {
+                let code = entrada::codigo_boton_rueda(lineas);
+                let muestra = entrada::reporte_raton(
+                    code,
+                    col.min(cols.saturating_sub(1)) + 1,
+                    fila.min(rows.saturating_sub(1)) + 1,
+                    false,
+                    sgr,
+                    entrada::modificadores_raton(estado),
+                );
+                for _ in 0..lineas.unsigned_abs() {
+                    if self.reportar_raton(code, col, fila, false, estado, true, TipoSalida::Rueda) {
+                        eventos_pty += 1;
+                        bytes_pty += muestra.len();
+                    } else {
+                        break;
+                    }
                 }
+                movido = true;
+            } else if en_alt {
+                let tecla: &[u8] = if lineas > 0 { b"\x1b[A" } else { b"\x1b[B" };
+                let datos = tecla.repeat(lineas.unsigned_abs() as usize);
+                eventos_pty = lineas.unsigned_abs() as usize;
+                bytes_pty = datos.len();
+                self.encolar_pty(TipoSalida::Rueda, datos);
+                movido = true;
+            } else {
+                self.scroll_by(lineas as i64);
+                movido = true;
             }
-            return true;
         }
-        if en_alt {
-            let tecla: &[u8] = if lineas > 0 { b"\x1b[A" } else { b"\x1b[B" };
-            let _ = self.sesion.escribir(&tecla.repeat(lineas.unsigned_abs() as usize));
-            return true;
+        if let Some(d) = self.diag_raton.as_ref() {
+            let tipo = if tiene_direccion {
+                match direccion {
+                    GDK_SCROLL_UP => "UP",
+                    GDK_SCROLL_DOWN => "DOWN",
+                    GDK_SCROLL_LEFT => "LEFT",
+                    GDK_SCROLL_RIGHT => "RIGHT",
+                    _ => "desconocida",
+                }
+            } else if tiene_deltas {
+                "SMOOTH"
+            } else {
+                "desconocida"
+            };
+            d.log(&format!(
+                "evento=scroll gdk_type={} tipo={} ret_dir={} dir={} ret_deltas={} dx={:.6} dy={:.6} unidad_linea={:.3} resto={:.3} lineas={} modo={} alt={} scroll={}->{} eventos_pty={} bytes_pty={}",
+                gdk_tipo,
+                tipo,
+                tiene_direccion as u8,
+                direccion,
+                tiene_deltas as u8,
+                dx,
+                dy,
+                entrada::UNIDAD_RUEDA_LINEA,
+                self.rueda.resto(),
+                lineas,
+                modo,
+                en_alt as u8,
+                antes,
+                self.scroll,
+                eventos_pty,
+                bytes_pty,
+            ));
         }
-        self.scroll_by(lineas as i64);
-        true
+        movido
     }
 
     fn dibujar(&mut self, cr: *mut Cairo) {
         if self.cerrada || cr.is_null() {
             return;
         }
+        if let Some(d) = self.diag.as_mut() {
+            d.repintado();
+        }
         self.ajustar_tamano();
+        let t0 = self.medir_inicio();
         let (vista, scroll_ok) = {
             let t = self.sesion.term();
             let s = self.scroll.min(t.scrollback.len());
-            (dibujo::capturar_vista(&t, s, self.enfocada, self.preedit.clone()), s)
+            (dibujo::capturar_vista_sel(&t, s, self.enfocada, self.preedit.clone(), self.seleccion), s)
         };
+        self.anotar_mutex(t0);
         self.scroll = scroll_ok;
         unsafe { dibujo::dibujar(cr, 0, 0, &self.fuentes, &vista, &mut self.iconos) };
+        if let Some(menu) = self.menu_ctx.as_ref() {
+            unsafe { dibujo::dibujar_menu(cr, &self.fuentes, menu, self.seleccion.is_some()) };
+        }
         if !self.im.is_null() && vista.scroll == 0 {
             let cx = vista.cursor_col.min(vista.cols.saturating_sub(1));
             let cy = vista.cursor_row.min(vista.rows.saturating_sub(1));
@@ -494,6 +1077,18 @@ impl App {
             unsafe { g_source_remove(self.redraw_source) };
             self.redraw_source = 0;
         }
+        if self.flush_source != 0 {
+            unsafe { g_source_remove(self.flush_source) };
+            self.flush_source = 0;
+        }
+        if self.diag_source != 0 {
+            unsafe { g_source_remove(self.diag_source) };
+            self.diag_source = 0;
+        }
+        self.cancelar_auto_scroll();
+        self.menu_ctx = None;
+        self.clipboard_vivo.store(false, Ordering::Release);
+        self.cola.vaciar();
         if self.io_source != 0 {
             unsafe { g_source_remove(self.io_source) };
             self.io_source = 0;
@@ -537,7 +1132,15 @@ fn con_app_bool(data: *mut c_void, por_defecto: bool, f: impl FnOnce(&mut App) -
         }
         let celda = unsafe { &*(data as *const RefCell<App>) };
         match celda.try_borrow_mut() {
-            Ok(mut app) => f(&mut app),
+            Ok(mut app) => {
+                let medir = app.diag.is_some();
+                let t0 = if medir { Some(Instant::now()) } else { None };
+                let resultado = f(&mut app);
+                if let (Some(d), Some(t0)) = (app.diag.as_mut(), t0) {
+                    d.tiempo_evento(t0.elapsed());
+                }
+                resultado
+            }
             Err(_) => por_defecto,
         }
     }));
@@ -557,7 +1160,12 @@ fn con_app_void(data: *mut c_void, f: impl FnOnce(&mut App)) {
         }
         let celda = unsafe { &*(data as *const RefCell<App>) };
         if let Ok(mut app) = celda.try_borrow_mut() {
+            let medir = app.diag.is_some();
+            let t0 = if medir { Some(Instant::now()) } else { None };
             f(&mut app);
+            if let (Some(d), Some(t0)) = (app.diag.as_mut(), t0) {
+                d.tiempo_evento(t0.elapsed());
+            }
         }
     }));
     if res.is_err() {
@@ -646,6 +1254,33 @@ extern "C" fn timeout_redraw_cb(data: *mut c_void) -> c_int {
         app.redraw_source = 0;
         app.repintar_coalescido();
         false // el timeout es de un solo disparo
+    });
+    0
+}
+
+extern "C" fn timeout_flush_cb(data: *mut c_void) -> c_int {
+    let _ = con_app_bool(data, false, |app| {
+        app.flush_source = 0;
+        app.drenar_cola_pty();
+        false // un disparo; si sigue habiendo cola se reprograma
+    });
+    0
+}
+
+extern "C" fn timeout_diag_cb(data: *mut c_void) -> c_int {
+    con_app_bool(data, false, |app| {
+        app.informar_diag();
+        !app.cerrada
+    })
+}
+
+extern "C" fn timeout_sel_scroll_cb(data: *mut c_void) -> c_int {
+    let _ = con_app_bool(data, false, |app| {
+        app.scroll_sel_source = 0;
+        if app.paso_auto_scroll() && !app.cerrada {
+            app.scroll_sel_source = unsafe { g_timeout_add(40, Some(timeout_sel_scroll_cb), app.data) };
+        }
+        false
     });
     0
 }
@@ -810,6 +1445,8 @@ pub fn ejecutar(args: &[String]) -> i32 {
     }
 
     let despertador = sesion.despertador();
+    let diag = super::diagnostico::activo_por_entorno();
+    let diag_raton = super::diagnostico::DiagRaton::activo_por_entorno();
     let app = Box::new(RefCell::new(App {
         ventana,
         area,
@@ -822,6 +1459,20 @@ pub fn ejecutar(args: &[String]) -> i32 {
         io_source: 512,
         sync_source: 0,
         redraw_source: 0,
+        flush_source: 0,
+        cola: ColaSalida::nueva(),
+        ultimo_movimiento: None,
+        rueda: entrada::AcumuladorRueda::nuevo(),
+        diag,
+        diag_source: 0,
+        diag_raton,
+        seleccion: None,
+        seleccion_ancla: None,
+        seleccionando: false,
+        ultimo_puntero: None,
+        scroll_sel_source: 0,
+        menu_ctx: None,
+        clipboard_vivo: Arc::new(AtomicBool::new(true)),
         im_commit_id: 61,
         im_preedit_id: 62,
         canal: std::ptr::null_mut(),
@@ -843,7 +1494,13 @@ pub fn ejecutar(args: &[String]) -> i32 {
         ultimo_cursor_style: 0,
     }));
     let data = &*app as *const RefCell<App> as *mut c_void;
-    app.borrow_mut().data = data;
+    {
+        let mut a = app.borrow_mut();
+        a.data = data;
+        if a.diag.is_some() {
+            a.diag_source = unsafe { g_timeout_add(1000, Some(timeout_diag_cb), data) };
+        }
+    }
 
     // Contexto de entrada: commit/preedit propios del hilo principal.
     let (commit_id, preedit_id) = unsafe {

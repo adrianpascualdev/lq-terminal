@@ -74,13 +74,25 @@ funcionando, renderizado/teclado/ratón/redimensionado/scrollback/alternativa
 verificados, cierre limpio, headless conservado y pruebas visuales pendientes
 identificadas explícitamente.
 
+## Fase 2.3 — Ratón completo, selección y portapapeles (completada)
+
+- Corregir la escala de rueda suave GDK (unidades de scroll, no píxeles) para
+  ratón/touchpad físico, con deltas fraccionarios, cambios de dirección y
+  diagnóstico opt-in `LUCQA_MOUSE_DIAG=1`.
+- Selección de texto local: arrastre bidireccional/multilínea, doble/triple clic,
+  resaltado, scrollback, auto-scroll en bordes, Unicode/CJK y cancelación;
+  `Shift`+selección con aplicaciones que capturan el ratón.
+- Portapapeles nativo GTK3 por FFI: `Ctrl+Shift+C/V`, PRIMARY y botón central,
+  bracketed paste, textos grandes sin truncar, menú contextual y lectura
+  asíncrona segura al cerrar.
+- Mantener cola no bloqueante, coalescencia, modos de ratón VT y pruebas; validar
+  Wayland y XWayland, dejando explícita la prueba con hardware físico pendiente.
+
 ## Fase 3 — Paridad funcional de terminal Linux (no iniciada)
 
 - Pestañas y barra de pestañas Linux.
 - Restauración visual de sesiones (la persistencia base ya existe).
 - Menús y pantalla de opciones Linux (incluida la selección de fuentes).
-- Selección de texto, copiar/pegar, portapapeles (`wl-copy`/`xclip`/`xsel`) y
-  arrastrar y soltar.
 - Enlaces con Ctrl+clic usando el comportamiento Linux ya separado.
 - Búsqueda en historial y notificaciones de escritorio/progreso cuando
   corresponda.
