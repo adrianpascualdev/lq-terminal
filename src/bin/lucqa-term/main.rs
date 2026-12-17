@@ -12,9 +12,11 @@
 
 #[path = "../../glyphs.rs"]
 mod glyphs;
-// En Linux los módulos compartidos se exponen mientras el backend de la Fase 1 los
+// En Linux los módulos compartidos se exponen mientras el backend gráfico los
 // consume; siguen compilándose y probándose en Linux. En Windows/macOS los usan
 // `app` y `mac` y permanecen privados.
+#[cfg(target_os = "linux")]
+pub mod headless;
 #[cfg(target_os = "linux")]
 pub mod links;
 #[cfg(not(target_os = "linux"))]
@@ -23,6 +25,8 @@ mod links;
 pub mod opts;
 #[cfg(not(target_os = "linux"))]
 mod opts;
+#[cfg(target_os = "linux")]
+pub mod procfs;
 #[cfg(target_os = "linux")]
 pub mod pty;
 #[cfg(not(target_os = "linux"))]
@@ -73,6 +77,10 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 fn main() {
-    eprintln!("lucqa-term: el backend gráfico para Linux aún no está implementado (Fase 0).");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--test") {
+        std::process::exit(headless::run(&args[1..]));
+    }
+    eprintln!("lucqa-term: el backend gráfico para Linux aún no está implementado (Fase 2).");
     std::process::exit(1);
 }

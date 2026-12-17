@@ -138,3 +138,169 @@ módulos compartidos en Linux y separando las ramas de plataforma.
 Iniciar la Fase 1 solo tras revisar estos cambios: backend gráfico GTK3 + Cairo +
 Pango por FFI con Wayland nativo prioritario y compatibilidad X11, integrando el
 `pty/unix.rs` existente sin reescribirlo, y manteniendo sin tocar Windows/macOS.
+
+(Nota posterior: el mapa de fases se corrigió en la Fase 1; la interfaz gráfica
+es la Fase 2. Ver `ROADMAP.md` y `DECISIONS.md` D-020.)
+
+## Fase 1 — Completada (2026-12-17): núcleo PTY, procesos y headless Linux
+
+### Auditoría del PTY y decisión sobre `forkpty`
+
+Se revisó `pty/unix.rs` antes de modificarlo. `forkpty` ya creaba el
+pseudoterminal, la sesión, el grupo de la shell y la terminal de control
+correctamente, por lo que **se mantiene `forkpty`** y no se reescribe el PTY.
+
+Problemas encontrados y corregidos:
+
+- El hijo heredaba disposiciones de señales del padre (el runtime de Rust ignora
+  `SIGPIPE`) y la máscara de bloqueo; no se restauraban en Linux.
+- El entorno solo podía heredarse globalmente, sin forma de pasar variables
+  explícitas al hijo sin modificar el entorno del proceso con hilos.
+- Un fallo de `chdir` se ignoraba y el hijo continuaba en otra carpeta.
+- `FD_CLOEXEC` se activaba después del fork sin serializar contra otros hilos
+  que pudieran crear PTYs concurrentemente.
+- `waitpid` no estaba serializado; dos hilos podían recoger el mismo hijo y
+  `wait_exit` sobrescribía el código con un estado vacío al repetirse.
+- `kill(-pid, SIGKILL)` solo cubría el grupo de la shell: no alcanzaba grupos
+  de trabajos de job control ni protegía frente a reutilización de PID.
+- La lectura/escritura no distinguían errores reales, `write` ignoraba fallos,
+  `resize` no devolvía resultado y no había espera acotada con `poll`.
+- No había forma de monitorizar procesos Linux sin lanzar `ps` desde el código
+  compartido de macOS.
+
+### Cambios realizados
+
+- **`src/bin/lucqa-term/pty/unix.rs` (adaptado, no reescrito desde cero):**
+  - `forkpty` conservado; `SPAWN_LOCK` serializa fork + `FD_CLOEXEC`.
+  - `spawn` existente preservado; nuevo `spawn_with_env` en Linux con `envp`
+    explícito, resolución de PATH en el padre y `execve`.
+  - En Linux, restauración de señales comunes y máscara vacía en el hijo;
+    `chdir` falla con 126; errores de exec con 127.
+  - `read_chunk`/`write_all` con EINTR/EIO/EOF y propagación de errores;
+    `wait_readable` con `poll`; `resize_result` y propagación de SIGWINCH.
+  - `wait_exit`/`try_wait_exit`/`wait_exit_timeout` con mutex de recogida;
+    `alive` verifica `/proc` y `start_time` en Linux.
+  - `terminate(grace)` segura y acotada por sesión: verifica identidad,
+    incluye grupos de job control distintos, SIGTERM→SIGKILL y reescaneo;
+    procesos con `setsid` quedan fuera por diseño.
+  - Pruebas Linux de lectura/escritura, códigos, SIGPIPE, entorno/cwd/args,
+    resize y SIGWINCH, job control Bash, cierre de hijos, TERM ignorado,
+    EOF/errores, 6 sesiones concurrentes, estrés de líneas, 40 ciclos de
+    apertura/cierre con recuento exacto de descriptores en subproceso y cierre
+    sin bloqueo con hilo lector. La prueba original de CLOEXEC se conserva.
+- **`src/bin/lucqa-term/procfs.rs` (nuevo, solo Linux):**
+  - Monitorización por `/proc` sin `ps`/`top`: PID, PPID, PGID, SID, nombre,
+    estado, `start_time`, RSS en bytes, ticks de CPU, CPU% entre muestras,
+    árbol de descendientes, miembros de sesión y agregados saturantes.
+  - Parseo robusto de `stat` con nombres que contienen espacios/paréntesis;
+    valores de página y ticks por `sysconf`; omisión segura de procesos que
+    desaparecen o no se pueden leer.
+  - `signal_process` verifica `start_time` antes de señalar.
+  - Pruebas de parseo, basura/truncados, proceso actual, desaparición, árbol y
+    agregados, memoria/CPU reales y protección por `start_time`.
+- **`src/bin/lucqa-term/headless.rs` (nuevo, solo Linux):**
+  - `lucqa-term --test` sin argumentos: autoverificación acotada de arranque,
+    entorno explícito, cwd con espacios, VT, resize 80x24→100x30, salida 7 y
+    cierre limpio; hilo lector con `poll`, `stop` y `eof`, timeouts en todo.
+  - Modo `--test teclas.txt salida.txt [orden...]` equivalente al de macOS, con
+    `codigo_salida` añadido al volcado y limpieza acotada; `shell_argv` elige
+    el `lucqa` hermano, `$SHELL -l` o `/bin/sh -l`.
+  - Entorno preparado sin mutar variables globales una vez iniciados hilos.
+  - Pruebas de autoverificación, modo de archivos y shells disponibles.
+- **`src/bin/lucqa-term/session.rs`:**
+  - `save_to`/`load_from` separados para pruebas aisladas; temporal único en la
+    misma carpeta, `sync_all`, renombrado atómico y limpieza en error; carga
+    tolerante de archivos corruptos/inexistentes y ajuste de activa fuera de
+    rango; lista vacía elimina el archivo.
+  - Rutas Claude Code/OpenCode revisadas y probadas con fixtures temporales
+    aislados (sin conversaciones ni credenciales reales).
+  - Pruebas de guardado/recuperación, atomicidad, corruptos, espacios,
+    independencia entre sesiones y fixtures de agentes.
+- **`src/bin/lucqa-term/main.rs`:**
+  - En Linux `--test` despacha al modo headless; la ejecución normal mantiene
+    el aviso de backend gráfico no implementado (Fase 2) y sale con código 1.
+  - Declarados módulos Linux `procfs` y `headless`.
+- **Documentación:** actualizados `ROADMAP.md` (fases corregidas),
+  `ARCHITECTURE.md`, `TESTING.md`, `DECISIONS.md` (D-015 a D-020) y este
+  `PROGRESS.md`. `Cargo.toml`, `Cargo.lock` y ramas Windows/macOS no se tocaron.
+
+### Verificación real de la Fase 1
+
+| Comando | Resultado real |
+| --- | --- |
+| `cargo check --bin lucqa` | OK, 0 avisos |
+| `cargo check --bin lucqa-term` | OK, 0 avisos |
+| `cargo check --all-targets` | OK, 0 avisos |
+| `cargo test --bin lucqa` | 27 superadas, 0 fallidas, 0 omitidas |
+| `cargo test --bin lucqa-term` | 40 superadas, 0 fallidas, 0 omitidas |
+| `cargo test` | 67 superadas, 0 fallidas, 0 omitidas |
+| `cargo build --release` | OK, 0 avisos |
+| `git diff --check` | OK, código 0 |
+
+Modo headless de release sin servidor gráfico:
+
+- `env -u DISPLAY -u WAYLAND_DISPLAY ./target/release/lucqa-term --test`:
+  `lucqa-term --test: OK (PTY, entorno, cwd, vt, 80x24→100x30, salida 7, cierre limpio)`.
+- `./target/release/lucqa-term`: aviso de backend gráfico no implementado
+  (Fase 2) y código de salida 1, como corresponde.
+- El modo de archivos se comprobó con las cinco shells, todas con
+  `LUCQA_SHELL_OK`, `shell_viva=false` y `codigo_salida=5`:
+  - `lucqa` (binario release hermano, sin orden explícita).
+  - Fish 4.9.3 (`--no-config -i`).
+  - Bash 5.3.20 (`--norc --noprofile -i`).
+  - Zsh 5.9.2 (`-f -i`).
+  - POSIX `/bin/sh` (`-i`).
+
+### Estrés, fugas y estado de procesos hijos
+
+- Pruebas automatizadas: 6 sesiones concurrentes aisladas; 4 sesiones
+  concurrentes × 40 líneas; 40 ciclos de apertura/cierre con comparación exacta
+  del número de descriptores en subproceso aislado.
+- Release: 30 ejecuciones secuenciales de `--test` sin fallos en 1614 ms y 8
+  ejecuciones concurrentes sin fallos.
+- Fugas de descriptores detectadas: **0** (antes == después en el bucle de 40).
+- Tras cerrar sesiones, las pruebas verifican que no queda vivo el proceso
+  shell ni los hijos en segundo plano, incluido un trabajo de Bash con grupo de
+  procesos distinto al de la shell; el volcado de las cinco shells muestra
+  `shell_viva=false`. No quedaron bloqueos en los hilos lectores.
+
+### Riesgos y limitaciones pendientes
+
+- No existe interfaz gráfica Linux todavía; GTK3/Cairo/Pango de ventana son
+  Fase 2.
+- Los procesos que se desacoplan intencionadamente con `setsid` no son
+  terminados por `Pty::terminate`; tampoco se buscan residuales por `sid` si la
+  shell ya fue recogida, para evitar PIDs reutilizados.
+- La comprobación de `start_time` antes de `kill` deja una ventana mínima sin
+  `pidfd`; está documentada.
+- La memoria agregada por RSS puede duplicar páginas compartidas; la CPU% de
+  un proceso multihilo puede superar 100 %.
+- Windows y macOS no se ejecutaron en esta máquina Linux; se revisaron
+  estáticamente y sus ramas principales no cambiaron de firma/comportamiento.
+- La restauración real de conversaciones de Claude Code/OpenCode no se ha
+  probado con instalaciones reales, solo con fixtures temporales.
+
+### Criterios de aceptación de la Fase 1
+
+| Criterio | Estado |
+| --- | --- |
+| Auditoría del PTY y decisión documentada | Cumplido (`forkpty` mantenido) |
+| Shells Lucqa, Fish, Bash, Zsh y sh | Cumplido en Linux; 0 omitidas |
+| Gestión segura de procesos, señales, CLOEXEC, resize/SIGWINCH | Cumplido |
+| Terminación acotada sin asumir un único grupo de procesos | Cumplido con límite `setsid` documentado |
+| Monitorización `/proc` reutilizable sin comandos externos | Cumplido |
+| Modo headless `--test` sin DISPLAY/WAYLAND_DISPLAY | Cumplido |
+| Sesiones atómicas y pruebas con fixtures aislados | Cumplido |
+| Pruebas obligatorias y de estrés acotadas | Cumplido (67 pruebas totales) |
+| Sin crates externos ni cambios en `Cargo.toml`/`Cargo.lock` | Cumplido |
+| Sin ventana GTK ni Fase 2 | Cumplido |
+| Windows/macOS sin regresiones deliberadas | Revisión estática; no ejecutados |
+| Cero errores y avisos de compilación | Cumplido |
+
+### Recomendación para Fase 2 (interfaz gráfica Linux)
+
+Comenzar la Fase 2 reutilizando `Pty::spawn_with_env`, `Pty::terminate`, el
+hilo lector con `poll`/`stop` y `procfs::sample` ya probados. Implementar la
+ventana mínima GTK3 + Cairo + Pango por FFI con Wayland nativo prioritario y
+compatibilidad X11, manteniendo el aviso sin GUI cuando no haya backend
+disponible y sin tocar las ramas Windows/macOS.
