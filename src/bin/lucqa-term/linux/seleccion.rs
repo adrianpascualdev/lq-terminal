@@ -5,9 +5,26 @@
 //! probarlas sin ventana; el hilo gráfico las usa con el mutex del VT ya tomado.
 
 use super::dibujo::PAD;
+use crate::glyphs::{icon_index, is_powerline};
 use crate::vt::Term;
 
 pub type Pos = (u64, usize);
+
+/// Glifos decorativos que no forman parte de un nombre de archivo/ruta: iconos
+/// Nerd Font (áreas de uso privado), iconos propios de Lucqa y separadores
+/// powerline. Se usan como separadores en la selección inteligente, pero una
+/// selección manual por arrastre los conserva porque la extracción no los filtra.
+pub fn glifo_decorativo(c: char) -> bool {
+    let u = c as u32;
+    icon_index(c).is_some()
+        || is_powerline(c)
+        || matches!(
+            u,
+            0xE000..=0xF8FF      // Private Use Area (Nerd Fonts, powerline, etc.)
+                | 0xF0000..=0xFFFFD // Supplementary Private Use Area-A
+                | 0x100000..=0x10FFFD // Supplementary Private Use Area-B
+        )
+}
 
 pub fn ordenar(a: Pos, b: Pos) -> (Pos, Pos) {
     if a <= b { (a, b) } else { (b, a) }
@@ -75,7 +92,11 @@ pub fn palabra_en(term: &Term, p: Pos) -> Option<(Pos, Pos)> {
         col -= 1;
     }
     let es_palabra = |i: usize| {
-        row.get(i).is_some_and(|c| c.wide != 2 && (c.ch.is_alphanumeric() || "\\/.:-_~@%+=#".contains(c.ch)))
+        row.get(i).is_some_and(|c| {
+            c.wide != 2
+                && !glifo_decorativo(c.ch)
+                && (c.ch.is_alphanumeric() || "\\/.:-_~@%+=#".contains(c.ch))
+        })
     };
     if !es_palabra(col) {
         return None;
@@ -105,8 +126,28 @@ pub fn palabra_en(term: &Term, p: Pos) -> Option<(Pos, Pos)> {
         }
     }
     let mut fin = b + 1;
-    while fin > a && row.get(fin - 1).is_some_and(|c| c.wide != 2 && matches!(c.ch, '.' | ':' | ',')) {
-        fin -= 1;
+    // `ls -F`/eza añaden indicadores de clasificación al final: dir `/`, enlace `@`,
+    // socket `=`, ejecutable `*`, fifo `|`. Los que pueden aparecer dentro de la
+    // palabra (`/`, `@`, `=`) solo se recortan si están al final; los internos
+    // (rutas, `archivo_config`, `user@host`, `clave=valor`) se conservan.
+    while fin > a + 1 {
+        let Some(ultimo) = row.get(fin - 1).map(|c| c.ch) else { break };
+        if matches!(ultimo, '/' | '@' | '=') {
+            fin -= 1;
+        } else {
+            break;
+        }
+    }
+    // Puntuación final de frase (`archivo.txt.`): se recorta salvo que el token sea
+    // una ruta de puntos legítima (`.`, `..`, `...`).
+    let solo_puntos = (a..fin).all(|i| row.get(i).is_some_and(|c| c.ch == '.'));
+    if !solo_puntos {
+        while fin > a + 1 && row.get(fin - 1).is_some_and(|c| c.wide != 2 && matches!(c.ch, '.' | ':' | ',')) {
+            fin -= 1;
+        }
+    }
+    if fin <= a {
+        return None;
     }
     Some(((p.0, a), (p.0, fin)))
 }
@@ -119,6 +160,8 @@ pub fn linea_en(term: &Term, p: Pos) -> Option<(Pos, Pos)> {
 }
 
 /// Texto seleccionado con saltos `\n` (no `\r\n`), conservando espacios interiores.
+/// No filtra glifos decorativos: es la base para la copia literal/manual y para la
+/// transformación inteligente de nombres.
 pub fn texto(term: &Term, sel: (Pos, Pos)) -> Option<String> {
     let (mut a, b) = ordenar(sel.0, sel.1);
     if a == b {
@@ -136,8 +179,98 @@ pub fn texto(term: &Term, sel: (Pos, Pos)) -> Option<String> {
     if a > b {
         return None;
     }
-    let out = term.text_range(a, b).replace("\r\n", "\n");
+    let out: String = term
+        .text_range(a, b)
+        .replace("\r\n", "\n")
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect();
     (!out.is_empty()).then_some(out)
+}
+
+/// Limpia una línea seleccionada para copiar un nombre de archivo/carpeta: si la
+/// línea empieza (tras espacios iniciales opcionales) por uno o más glifos
+/// decorativos, elimina esos glifos y los espacios de separación posteriores.
+/// Conserva los espacios internos del nombre. Si la línea no empieza por un glifo
+/// decorativo no se toca (no se eliminan espacios ni Unicode legítimos).
+fn limpiar_linea_inteligente(linea: &str) -> String {
+    let mut ws = 0usize;
+    while ws < linea.len() {
+        let Some(c) = linea[ws..].chars().next() else { break };
+        if c == ' ' || c == '\t' {
+            ws += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let Some(primero) = linea[ws..].chars().next() else {
+        return linea.to_string();
+    };
+    if !glifo_decorativo(primero) {
+        return linea.to_string();
+    }
+    let mut pos = ws;
+    while pos < linea.len() {
+        let Some(c) = linea[pos..].chars().next() else { break };
+        if glifo_decorativo(c) || c == ' ' || c == '\t' {
+            pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut contenido = &linea[pos..];
+    // Indicadores de clasificación de `ls -F`/eza al final de una entrada con icono.
+    // Solo se recortan si queda nombre antes; no se toca el interior de rutas.
+    while let Some(c) = contenido.chars().next_back() {
+        let resto_len = contenido.len() - c.len_utf8();
+        if matches!(c, '/' | '*' | '@' | '=' | '|') && resto_len > 0 {
+            contenido = &contenido[..resto_len];
+        } else {
+            break;
+        }
+    }
+    contenido.to_string()
+}
+
+/// Limpieza para selección inteligente (Ctrl+Shift+C, PRIMARY y menú «Copiar»):
+/// elimina iconos decorativos iniciales y sus espacios de separación, línea a
+/// línea. Los iconos internos o seleccionados sin ser prefijo se conservan; para
+/// copiar el texto literal completo está el menú «Copiar literal».
+pub fn limpiar_para_copiar(texto: &str) -> String {
+    texto
+        .split('\n')
+        .map(limpiar_linea_inteligente)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Texto de una selección aplicando la limpieza inteligente de nombres.
+pub fn texto_inteligente(term: &Term, sel: (Pos, Pos)) -> Option<String> {
+    let mut bruto = texto(term, sel)?;
+    let (inicio, _) = ordenar(sel.0, sel.1);
+    if bruto.starts_with([' ', '\t']) && hay_icono_antes(term, inicio) {
+        bruto = bruto.trim_start_matches(|c| c == ' ' || c == '\t').to_string();
+    }
+    let limpio = limpiar_para_copiar(&bruto);
+    (!limpio.is_empty()).then_some(limpio)
+}
+
+/// ¿La selección empieza en los espacios de separación que siguen a un icono
+/// decorativo no incluido en la selección? En ese caso también se limpian.
+fn hay_icono_antes(term: &Term, inicio: Pos) -> bool {
+    let Some(row) = term.line(inicio.0.saturating_sub(term.sb_base) as usize) else {
+        return false;
+    };
+    let mut i = inicio.1;
+    while i > 0 {
+        i -= 1;
+        let Some(c) = row.get(i) else { break };
+        if c.ch == ' ' || c.ch == '\t' {
+            continue;
+        }
+        return glifo_decorativo(c.ch);
+    }
+    false
 }
 
 /// Columnas `[inicio, fin)` que deben resaltarse en una fila visible de la vista.
@@ -181,18 +314,19 @@ pub struct MenuCtx {
 
 pub const MENU_ANCHO: f64 = 150.0;
 pub const MENU_FILA: f64 = 28.0;
+pub const MENU_FILAS: usize = 3;
 
 impl MenuCtx {
     pub fn nuevo(x: f64, y: f64, ancho_widget: f64, alto_widget: f64) -> Self {
         let ancho = MENU_ANCHO;
-        let alto = MENU_FILA * 2.0;
+        let alto = MENU_FILA * MENU_FILAS as f64;
         let x = x.max(0.0).min((ancho_widget - ancho).max(0.0));
         let y = y.max(0.0).min((alto_widget - alto).max(0.0));
         Self { x, y, ancho, alto_fila: MENU_FILA }
     }
 
     pub fn dentro(&self, x: f64, y: f64) -> bool {
-        x >= self.x && x < self.x + self.ancho && y >= self.y && y < self.y + self.alto_fila * 2.0
+        x >= self.x && x < self.x + self.ancho && y >= self.y && y < self.y + self.alto_fila * MENU_FILAS as f64
     }
 
     pub fn copiar(&self, x: f64, y: f64) -> bool {
@@ -200,7 +334,11 @@ impl MenuCtx {
     }
 
     pub fn pegar(&self, x: f64, y: f64) -> bool {
-        self.dentro(x, y) && y >= self.y + self.alto_fila
+        self.dentro(x, y) && y >= self.y + self.alto_fila && y < self.y + self.alto_fila * 2.0
+    }
+
+    pub fn copiar_literal(&self, x: f64, y: f64) -> bool {
+        self.dentro(x, y) && y >= self.y + self.alto_fila * 2.0
     }
 
     pub fn rect_fila(&self, indice: usize) -> (f64, f64, f64, f64) {
@@ -322,5 +460,193 @@ mod tests {
         assert!(!m.dentro(m.x - 1.0, m.y));
         let r = m.rect_fila(1);
         assert_eq!((r.1, r.3), (m.y + MENU_FILA, MENU_FILA));
+    }
+
+    fn palabra_en_fila(term: &Term, fila: usize, col: usize) -> Option<String> {
+        let p = (term.sb_base + fila as u64, col);
+        let sel = palabra_en(term, p)?;
+        texto(term, sel)
+    }
+
+    #[test]
+    fn glifos_nerd_fonts_son_separadores_no_parte_de_la_palabra() {
+        assert!(glifo_decorativo('\u{E5FF}'));
+        assert!(glifo_decorativo('\u{F48A}'));
+        assert!(glifo_decorativo('\u{F08DE}'));
+        assert!(glifo_decorativo('\u{E0B0}'));
+        assert!(!glifo_decorativo('C'));
+        assert!(!glifo_decorativo('.'));
+        assert!(!glifo_decorativo('中'));
+
+        let mut t = Term::new(80, 16);
+        let lineas = [
+            "\u{E5FF} src/main.rs",
+            "\u{F48A} README.md",
+            "\u{E68B} Cargo.toml",
+            "\u{F02D} .gitignore",
+            "\u{F08DE} archivo-test.rs",
+            "\u{E5FF} archivo_config.json",
+            "\u{E5FF} configuración.json",
+            "\u{F48A}Cargo.toml",
+            "\u{E5FF}   src/main.rs",
+            "\u{E5FF} 中文.txt",
+        ];
+        t.feed((lineas.join("\r\n")).as_bytes());
+        let esperado = [
+            "src/main.rs",
+            "README.md",
+            "Cargo.toml",
+            ".gitignore",
+            "archivo-test.rs",
+            "archivo_config.json",
+            "configuración.json",
+            "Cargo.toml",
+            "src/main.rs",
+            "中文.txt",
+        ];
+        for (fila, esperado) in esperado.iter().enumerate() {
+            let col = if fila == 7 { 5 } else { 4 };
+            let got = palabra_en_fila(&t, fila, col).expect("palabra");
+            assert_eq!(got, *esperado, "fila {fila}");
+            assert!(!got.chars().any(glifo_decorativo), "icono decorativo copiado en fila {fila}: {got:?}");
+            assert!(!got.starts_with(' ') && !got.ends_with(' '), "espacios exteriores en fila {fila}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn indicadores_de_clasificacion_de_ls_se_distinguen() {
+        let mut t = Term::new(80, 16);
+        let lineas = [
+            "\u{E5FF} mi-proyecto/",
+            "\u{E5FF} README.md*",
+            "\u{E5FF} enlace@",
+            "\u{E5FF} socket=",
+            "\u{E5FF} src/main.rs",
+            "\u{E5FF} ~/Projects/lq-terminal",
+            "\u{E5FF} archivo_config.json",
+            "\u{F48A} archive.tar.gz",
+            "\u{E5FF} usuario@host",
+            "\u{E5FF} clave=valor",
+            "\u{E5FF} .gitignore",
+            "\u{E5FF} ..",
+        ];
+        t.feed((lineas.join("\r\n")).as_bytes());
+        let esperado = [
+            "mi-proyecto",
+            "README.md",
+            "enlace",
+            "socket",
+            "src/main.rs",
+            "~/Projects/lq-terminal",
+            "archivo_config.json",
+            "archive.tar.gz",
+            "usuario@host",
+            "clave=valor",
+            ".gitignore",
+            "..",
+        ];
+        for (fila, esperado) in esperado.iter().enumerate() {
+            let col = if fila == 11 { 2 } else { 4 };
+            let got = palabra_en_fila(&t, fila, col).expect("palabra");
+            assert_eq!(got, *esperado, "fila {fila}");
+        }
+    }
+
+    #[test]
+    fn seleccion_manual_conserva_iconos_y_ansi_no_se_copia() {
+        // Selección manual deliberada de icono + nombre: no se elimina el icono.
+        let mut t = Term::new(40, 4);
+        t.feed("\u{1b}[1;33m\u{F48A}Cargo.toml\u{1b}[0m\r\n\u{E5FF} README.md\r\n".as_bytes());
+        let sb = t.sb_base;
+        // Icono U+F48A + "Cargo.toml" = 11 celdas.
+        let sel = ((sb, 0), (sb, 11));
+        let txt = texto(&t, sel).unwrap();
+        assert_eq!(txt, "\u{F48A}Cargo.toml");
+        assert!(txt.chars().any(glifo_decorativo));
+
+        // Selección manual de otra fila con espacio e icono también conserva ambos.
+        let sel2 = ((sb + 1, 0), (sb + 1, 11));
+        let txt2 = texto(&t, sel2).unwrap();
+        assert_eq!(txt2, "\u{E5FF} README.md");
+
+        // Doble clic en el nombre no copia el icono ni espacios exteriores.
+        let mut t2 = Term::new(80, 8);
+        t2.feed("\u{1b}[38;2;122;162;247m\u{E5FF}   src/main.rs\u{1b}[0m\r\n\u{1b}[1;32m\u{F48A} configuración.json\u{1b}[0m\r\n".as_bytes());
+        let got = palabra_en_fila(&t2, 0, 7).unwrap();
+        assert_eq!(got, "src/main.rs");
+        let got2 = palabra_en_fila(&t2, 1, 4).unwrap();
+        assert_eq!(got2, "configuración.json");
+        // Nada de secuencias ANSI ni controles en el texto copiado.
+        for s in [txt, txt2, got, got2] {
+            assert!(s.chars().all(|c| c == '\n' || !c.is_control()), "control/ANSI filtrado: {s:?}");
+            assert!(!s.contains('\u{1b}'));
+        }
+
+        // Multilínea: el salto se conserva y, al ser selección manual, el icono de la
+        // línea final también se conserva (no hay filtrado global de glifos).
+        let mut t3 = Term::new(40, 4);
+        t3.feed("\u{E5FF} uno.txt\r\n\u{E5FF} dos.txt\r\n".as_bytes());
+        let sb3 = t3.sb_base;
+        let sel3 = ((sb3, 2), (sb3 + 1, 9));
+        assert_eq!(texto(&t3, sel3).unwrap(), "uno.txt\n\u{E5FF} dos.txt");
+    }
+
+    #[test]
+    fn ejemplo_real_eza_carpeta_al_copiar_inteligente() {
+        // Caso exacto comunicado: copiar una carpeta de eza y pegar «cd …».
+        let limpio = limpiar_para_copiar("\u{E5FF} tools");
+        assert_eq!(limpio, "tools");
+        assert_eq!(format!("cd {limpio}"), "cd tools");
+        assert_eq!(limpiar_para_copiar("\u{E5FF}   tools"), "tools");
+        assert_eq!(limpiar_para_copiar("\u{E5FF}\u{F115}  tools"), "tools");
+        // Espacios internos del nombre y Unicode legítimo se conservan.
+        assert_eq!(limpiar_para_copiar("\u{E5FF} mi archivo.txt"), "mi archivo.txt");
+        assert_eq!(limpiar_para_copiar("\u{E5FF} configuración.json"), "configuración.json");
+        // Varias entradas de eza seleccionadas: se limpia cada prefijo y se conservan
+        // los saltos de línea.
+        assert_eq!(
+            limpiar_para_copiar("\u{E5FF} tools/\n\u{E5FF} src/main.rs"),
+            "tools\nsrc/main.rs"
+        );
+        // Un icono en medio del texto o espacios sin icono inicial no se eliminan.
+        assert_eq!(limpiar_para_copiar("uno \u{E5FF} dos"), "uno \u{E5FF} dos");
+        assert_eq!(limpiar_para_copiar("  tools"), "  tools");
+    }
+
+    #[test]
+    fn arrastre_y_doble_clic_comparten_limpieza_y_literal_se_conserva() {
+        let mut t = Term::new(60, 4);
+        t.feed("\u{E5FF} tools\r\n\u{E5FF} mi archivo.txt\r\n".as_bytes());
+        let sb = t.sb_base;
+        // Arrastre manual de toda la entrada (incluido icono y separación).
+        let arrastre = ((sb, 0), (sb, 7));
+        assert_eq!(texto(&t, arrastre).unwrap(), "\u{E5FF} tools");
+        assert_eq!(texto_inteligente(&t, arrastre).unwrap(), "tools");
+        // Doble clic sobre el nombre produce el mismo resultado limpio.
+        let (a, b) = palabra_en(&t, (sb, 4)).unwrap();
+        assert_eq!(texto(&t, (a, b)).unwrap(), "tools");
+        assert_eq!(texto_inteligente(&t, (a, b)).unwrap(), "tools");
+        // Nombre con espacio interno: el arrastre de la entrada conserva el espacio.
+        let arrastre2 = ((sb + 1, 0), (sb + 1, 16));
+        assert_eq!(texto(&t, arrastre2).unwrap(), "\u{E5FF} mi archivo.txt");
+        assert_eq!(texto_inteligente(&t, arrastre2).unwrap(), "mi archivo.txt");
+        // Arrastre que empieza en la separación posterior al icono (sin incluir el
+        // icono): también se limpian los espacios de separación exteriores.
+        let tras_icono = ((sb, 1), (sb, 7));
+        assert_eq!(texto(&t, tras_icono).unwrap(), " tools");
+        assert_eq!(texto_inteligente(&t, tras_icono).unwrap(), "tools");
+        // La copia literal sigue teniendo el icono y la separación original.
+        assert_eq!(texto(&t, arrastre).unwrap(), "\u{E5FF} tools");
+    }
+
+    #[test]
+    fn menu_contextual_tiene_copiar_literal() {
+        let m = MenuCtx::nuevo(100.0, 100.0, 400.0, 300.0);
+        assert!(m.copiar(m.x + 5.0, m.y + 5.0));
+        assert!(m.pegar(m.x + 5.0, m.y + MENU_FILA + 5.0));
+        assert!(m.copiar_literal(m.x + 5.0, m.y + MENU_FILA * 2.0 + 5.0));
+        assert!(!m.copiar_literal(m.x + 5.0, m.y + MENU_FILA + 5.0));
+        assert!(m.dentro(m.x + 5.0, m.y + MENU_FILA * 3.0 - 1.0));
+        assert!(!m.dentro(m.x + 5.0, m.y + MENU_FILA * 3.0 + 1.0));
     }
 }

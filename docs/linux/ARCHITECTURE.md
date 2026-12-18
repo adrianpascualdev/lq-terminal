@@ -170,15 +170,23 @@ Módulos compartidos reutilizados sin duplicar el motor: `vt.rs`, `width.rs`,
   celda. Con una aplicación TUI capturando el ratón, `Shift` inicia selección
   local en vez de enviar el evento.
 - **Selección y portapapeles:** clic+arrastre, multilínea, doble clic en
-  palabra/path y triple clic en línea; resaltado Cairo; selección absoluta sobre
-  scrollback con auto-scroll por timer de 40 ms solo en bordes durante arrastre;
-  `Ctrl+Shift+C/V`, botón central (PRIMARY con respaldo CLIPBOARD), menú
-  contextual propio y pegado bracketed. El portapapeles usa GTK3/GDK por FFI
-  con lectura asíncrona (`gtk_clipboard_request_text` + `g_idle_add`) y contexto
-  de vida `Arc<AtomicBool>`; no intervienen `wl-copy`/`xclip`. Los pegados
-  grandes se trocean en 32 KiB y se conservan íntegros en la cola. Diagnóstico
-  opcional de rueda con `LUCQA_MOUSE_DIAG=1`. En Fase 2.3 no hay pestañas
-  múltiples ni selección/copia/pegado de imágenes (fases posteriores).
+  palabra/path y triple clic en línea; los glifos decorativos Nerd Font/
+  Powerline/uso privado actúan como separadores explícitos en la selección
+  inteligente y los indicadores finales `ls -F` (`/`, `@`, `=`, `*`) se recortan
+  solo al final del token, preservando puntos/guiones/guiones bajos y `/`, `@`,
+  `=` internos; además `texto_inteligente` limpia por línea prefijos de icono y
+  separación tanto en arrastre como en doble clic, y `Ctrl+Shift+C`/PRIMARY lo
+  aplican; el menú contextual ofrece **«Copiar literal»** para copiar el texto
+  crudo con iconos. Resaltado Cairo; selección
+  absoluta sobre scrollback con auto-scroll por timer de 40 ms solo en bordes
+  durante arrastre; `Ctrl+Shift+C/V`, botón central (PRIMARY con respaldo
+  CLIPBOARD), menú contextual propio y pegado bracketed. El portapapeles usa
+  GTK3/GDK por FFI con lectura asíncrona (`gtk_clipboard_request_text` +
+  `g_idle_add`) y contexto de vida `Arc<AtomicBool>`; no intervienen
+  `wl-copy`/`xclip`. Los pegados grandes se trocean en 32 KiB y se conservan
+  íntegros en la cola. Diagnóstico opcional de rueda con `LUCQA_MOUSE_DIAG=1`.
+  En Fase 2.4 no hay pestañas múltiples ni selección/copia/pegado de imágenes
+  (fases posteriores).
 
 ## Ventana, tamaño y escalado
 

@@ -428,14 +428,34 @@ impl App {
         };
         let texto = {
             let t = self.sesion.term();
-            seleccion::texto(&t, sel)
+            seleccion::texto_inteligente(&t, sel)
         };
         if let Some(texto) = texto {
-            portapapeles_copiar(&texto, true);
+            if !texto.is_empty() {
+                portapapeles_copiar(&texto, true);
+            }
         }
     }
 
     fn copiar(&mut self) {
+        let Some(sel) = self.seleccion else {
+            return;
+        };
+        let texto = {
+            let t = self.sesion.term();
+            seleccion::texto_inteligente(&t, sel)
+        };
+        if let Some(texto) = texto {
+            if !texto.is_empty() {
+                portapapeles_copiar(&texto, false);
+            }
+        }
+        self.redibujar();
+    }
+
+    /// Copia el texto literal de la selección, incluidos iconos decorativos, sin la
+    /// limpieza inteligente de nombres (opción explícita del menú contextual).
+    fn copiar_literal(&mut self) {
         let Some(sel) = self.seleccion else {
             return;
         };
@@ -769,6 +789,11 @@ impl App {
                     self.menu_ctx = None;
                     self.redibujar();
                     self.pegar(false);
+                    return true;
+                }
+                if menu.copiar_literal(x, y) && self.seleccion.is_some() {
+                    self.menu_ctx = None;
+                    self.copiar_literal();
                     return true;
                 }
                 self.menu_ctx = None;

@@ -473,3 +473,50 @@ Resultado verificado: 27 `lucqa` + 83 `lucqa-term` = 110 superadas, 0 fallidas.
 - La inyección virtual **no sustituye** la validación con ratón/touchpad físico:
   queda pendiente que el usuario ejecute el comando de diagnóstico anterior y
   confirme el comportamiento real.
+
+## Fase 2.4 — Selección con iconos Nerd Fonts y clasificación de `ls`
+
+### Pruebas automatizadas añadidas (6 en Fase 2.4)
+
+- `glifos_nerd_fonts_son_separadores_no_parte_de_la_palabra`: iconos
+  `U+E5FF`, `U+F48A`, `U+E68B`, `U+F02D`, `U+F08DE` con espacio, sin espacio,
+  con varios espacios y junto a CJK; el doble clic devuelve solo el nombre.
+- `indicadores_de_clasificacion_de_ls_se_distinguen`: recorta `/`, `@`, `=` y
+  `*` finales de `mi-proyecto/`, `README.md*`, `enlace@`, `socket=`; conserva
+  `src/main.rs`, `~/Projects/lq-terminal`, `archivo_config.json`,
+  `archive.tar.gz`, `usuario@host`, `clave=valor`, `.gitignore` y `..`.
+- `seleccion_manual_conserva_iconos_y_ansi_no_se_copia`: selección manual que
+  incluye icono conserva el glifo; salida ANSI coloreada no copia ESC/controles;
+  selección multilínea conserva `\n`.
+- `ejemplo_real_eza_carpeta_al_copiar_inteligente`: regresión exacta del caso
+  ` tools` → `cd tools`, múltiples iconos/espacios, espacios internos,
+  Unicode y multilínea.
+- `arrastre_y_doble_clic_comparten_limpieza_y_literal_se_conserva`: arrastre de
+  la entrada completa, selección empezando tras el icono y doble clic producen
+  el mismo nombre limpio; `texto()` crudo conserva el icono para «Copiar
+  literal».
+- `menu_contextual_tiene_copiar_literal`: el menú tiene tercera fila
+  «Copiar literal» y su geometría/hit-test.
+
+Resultado verificado: 27 pruebas de `lucqa` + 89 de `lucqa-term` = **116
+superadas**, 0 fallidas (se conservan las 113 anteriores).
+
+### Comprobación manual con el `ls` real
+
+1. En Fish (sin cambiar el alias), ejecutar en un directorio con archivos
+   variados. Probar `Cargo.toml`, `README.md`, `.gitignore`, `archivo-test.rs`,
+   `archivo_config.json`, `mi-proyecto/`, `src/main.rs`, `~/Projects/lq-terminal`
+   y un nombre Unicode.
+2. Hacer doble clic o arrastrar la entrada de eza (incluido el icono si se
+   arrastra) y copiar con `Ctrl+Shift+C` y con botón central/PRIMARY: debe
+   obtenerse solo el nombre, sin icono Nerd Font, sin espacios exteriores y sin
+   indicadores finales `/`, `@`, `=`, `*`. Probar el caso exacto `cd ` + pegar
+   `tools` → `cd tools`.
+3. Arrastrar manualmente incluyendo un icono y usar el menú contextual →
+   **«Copiar literal»**: el icono y la separación deben conservarse.
+4. Seleccionar varias líneas con `Shift`/arrastre y comprobar que se conservan
+   los saltos de línea y que no aparecen códigos ANSI.
+5. Probar `Shift`+selección dentro de Vim/Less/OpenCode sin cambios de
+   comportamiento respecto a Fase 2.3.
+
+No se modificó la configuración de Fish, eza ni Hyprland.

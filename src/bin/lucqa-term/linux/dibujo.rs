@@ -487,10 +487,10 @@ pub unsafe fn dibujar_menu(cr: *mut Cairo, fuentes: &Fuentes, menu: &super::sele
     if cr.is_null() {
         return;
     }
-    for (i, texto) in ["Copiar", "Pegar"].iter().enumerate() {
+    for (i, texto) in ["Copiar", "Pegar", "Copiar literal"].iter().enumerate() {
         let (x, y, w, h) = menu.rect_fila(i);
         rellenar_rect(cr, x, y, w, h, MENU_BG);
-        let color = if i == 0 && !copiar_activo { MENU_TEXTO_INACTIVO } else { MENU_TEXTO };
+        let color = if matches!(i, 0 | 2) && !copiar_activo { MENU_TEXTO_INACTIVO } else { MENU_TEXTO };
         fijar_color(cr, color);
         cairo_set_line_width(cr, 1.0);
         cairo_rectangle(cr, x + 0.5, y + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0));
@@ -506,7 +506,7 @@ pub unsafe fn dibujar_menu(cr: *mut Cairo, fuentes: &Fuentes, menu: &super::sele
     }
     fijar_color(cr, MENU_BORDE);
     cairo_set_line_width(cr, 1.0);
-    cairo_rectangle(cr, menu.x + 0.5, menu.y + 0.5, (menu.ancho - 1.0).max(1.0), (menu.alto_fila * 2.0 - 1.0).max(1.0));
+    cairo_rectangle(cr, menu.x + 0.5, menu.y + 0.5, (menu.ancho - 1.0).max(1.0), (menu.alto_fila * super::seleccion::MENU_FILAS as f64 - 1.0).max(1.0));
     cairo_stroke(cr);
 }
 

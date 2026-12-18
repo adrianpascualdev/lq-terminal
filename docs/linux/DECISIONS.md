@@ -360,3 +360,38 @@ mantienen salvo revisión explícita.
   sustituye la prueba con hardware físico; queda pendiente la validación del
   usuario. OpenCode TUI con `HOME` temporal no abrió superficie en el tiempo de
   prueba; Vim/Less/TUI simulada sí. No se inicia Fase 3 ni pestañas.
+
+## D-036 — Separadores decorativos y clasificación `ls` en selección inteligente (Fase 2.4)
+
+- **Contexto:** el alias de `ls` del usuario usa `eza --icons`; eza emite iconos
+  Nerd Font en PUA (`U+E5FF`, `U+F48A`, `U+F08DE`…) y puede añadir indicadores
+  de clasificación `/`, `*`, `@`, `=`, `|`.
+- **Decisión:** `glifo_decorativo` reconoce explícitamente PUA BMP/A/B, iconos
+  propios y Powerline como separadores de palabra en doble clic; nunca se filtran
+  de una selección manual. Se recortan indicadores de clasificación solo al final
+  del token (`/`, `@`, `=`, y `*`/`|` ya no son palabra), preservando `/`, `@`,
+  `=` internos y rutas de puntos `.`/`..`. `texto()` descarta controles distintos
+  de `\n` al copiar; el parser VT ya elimina ANSI.
+- **No heurísticas globales:** no se eliminan caracteres Unicode ni símbolos del
+  portapapeles; solo los glifos de uso privado/decorativos actúan como frontera y
+  los indicadores finales se recortan únicamente en selección inteligente.
+- **Alcance:** solo backend Linux; Windows/macOS revisados como referencia pero
+  no modificados. No se cambian Fish, eza, Hyprland, Cargo ni la Fase 3.
+
+## D-037 — Copia inteligente de nombres y opción «Copiar literal» (Fase 2.4)
+
+- **Causa raíz de la corrección incompleta:** Fase 2.4 solo limpiaba el
+  resultado de doble clic (`palabra_en`); el arrastre y PRIMARY copiaban
+  `texto()` crudo, de modo que ` tools` de eza se pegaba con icono y espacio.
+- **Decisión:** `texto_inteligente` + `limpiar_para_copiar` limpian por línea
+  los iconos decorativos iniciales y sus espacios de separación, incluso si el
+  arrastre empieza en esos espacios sin incluir el icono; conservan espacios
+  internos, Unicode y espacios sin icono inicial; recortan indicadores finales
+  solo en entradas con icono inicial. `Ctrl+Shift+C` y `publicar_primaria`
+  usan esa copia inteligente.
+- **Copia literal:** el menú contextual añade «Copiar literal» (tercera fila),
+  que usa `texto()` sin limpieza y conserva iconos, espacios y texto exacto. La
+  selección visual no cambia respecto al rango arrastrado.
+- **No eliminación global:** no se filtran caracteres Unicode ni iconos de la
+  terminal o del portapapeles; solo la transformación de copia inteligente
+  reconoce prefijos decorativos. Windows/macOS no se modificaron.

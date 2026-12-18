@@ -88,6 +88,17 @@ identificadas explícitamente.
 - Mantener cola no bloqueante, coalescencia, modos de ratón VT y pruebas; validar
   Wayland y XWayland, dejando explícita la prueba con hardware físico pendiente.
 
+## Fase 2.4 — Precisión de selección con iconos Nerd Fonts (completada)
+
+- Tratar explícitamente como separadores los glifos decorativos Nerd Font/
+  Powerline/uso privado en la selección inteligente, conservándolos en la
+  selección manual.
+- Recortar indicadores de clasificación `ls`/eza al final del nombre sin perder
+  puntos, guiones, guiones bajos ni separadores internos de rutas.
+- Añadir pruebas con iconos adyacentes/separados, extensión múltiple, ocultos,
+  rutas, Unicode/CJK, ANSI y selección manual/multilínea; menú «Copiar literal»
+  para conservar iconos y copia inteligente para nombres limpios.
+
 ## Fase 3 — Paridad funcional de terminal Linux (no iniciada)
 
 - Pestañas y barra de pestañas Linux.

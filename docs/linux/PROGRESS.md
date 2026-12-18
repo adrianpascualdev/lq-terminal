@@ -868,3 +868,102 @@ selección local.
 - No se probó Xorg real ni otro compositor Wayland; Windows/macOS no se
   compilaron (revisión estática de sus ramas intactas).
 - No se inició la Fase 3 ni el sistema de pestañas; quedan para la siguiente fase.
+
+## Fase 2.4 — Completada (2026-12-18): selección precisa con iconos Nerd Fonts
+
+### Investigación y causa raíz
+
+El alias de `ls` del usuario (en `~/.config/fish/config.fish`, sin modificarlo) es
+`eza --icons --group-directories-first -1`. Eza emite un icono Nerd Font en áreas
+de uso privado (`U+E5FF`, `U+F48A`, `U+E68B`, `U+F02D`, `U+F08DE`, `U+F00BA`…),
+seguido de espacio y del nombre; con `--group-directories-first`/clasificación
+también pueden aparecer indicadores finales `/`, `*`, `@`, `=`, `|`.
+
+En `linux/seleccion.rs`, `palabra_en` construía la palabra solo con
+`char::is_alphanumeric()` y la lista de caracteres de rutas, sin una regla
+explícita sobre glifos decorativos, y el recorte final solo contemplaba `.`, `:`
+y `,`:
+
+- Los iconos dependían de que `is_alphanumeric()` resultase falso y de que un
+  espacio los separase; no había garantía explícita para glifos decorativos
+  adyacentes o rangos Nerd Font/Powerline.
+- `/`, `@` y `=` sí estaban dentro del conjunto de palabra, por lo que un nombre
+  de directorio/enlace/socket con indicador de `ls` (`mi-proyecto/`, `enlace@`,
+  `socket=`) copiaba el indicador final.
+- `texto()` no filtraba explícitamente caracteres de control en la copia (aunque
+  el parser VT ya descarta las secuencias CSI/OSC).
+
+Las versiones Windows/macOS usan la misma idea simple de `word_at`; se revisaron
+como referencia y la mejora se aplicó solo al backend Linux para no alterar sus
+ramas.
+
+### Cambios realizados
+
+- **`src/bin/lucqa-term/linux/seleccion.rs`:**
+  - Nueva `glifo_decorativo(c)`: áreas de uso privado Unicode (BMP y planos
+    suplementarios A/B), iconos propios de Lucqa y separadores Powerline. Se usa
+    como separador explícito en la selección inteligente; nunca se elimina del
+    texto una selección manual.
+  - `palabra_en` excluye glifos decorativos como celdas de palabra, conserva
+    puntos, guiones, guiones bajos, rutas relativas/absolutas y Unicode/CJK.
+  - Recorta indicadores finales de clasificación `/`, `@`, `=` (y `*`/`|` ya no
+    son caracteres de palabra) solo al final del token: conserva `/` interno de
+    rutas, `@` interno (`usuario@host`) y `=` interno (`clave=valor`).
+  - Conserva rutas de puntos legítimas (`.`, `..`, `...`) sin recortarlas como
+    puntuación final.
+  - `texto()` ignora caracteres de control distintos de `\n` al copiar.
+  - Tres pruebas nuevas: iconos Nerd Font con y sin espacio y Unicode/CJK,
+    indicadores de `ls` frente a caracteres internos, selección manual que
+    conserva iconos y salida con colores ANSI sin ESC.
+- **Documentación:** `PROGRESS.md`, `TESTING.md`, `DECISIONS.md`,
+  `ARCHITECTURE.md` y `ROADMAP.md`.
+- Sin cambios en `Cargo.toml`/`Cargo.lock`, sin crates externas, sin tocar Fish,
+  eza, Hyprland ni el sistema, sin iniciar Fase 3.
+
+### Resultados de pruebas
+
+- Pruebas automatizadas: **27 de `lucqa` + 89 de `lucqa-term` = 116 superadas**,
+  0 fallidas, 0 omitidas (se conservan las 113 anteriores; 3 nuevas de la
+  corrección final de copia inteligente/literal).
+- Casos verificados por `cargo test`: `Cargo.toml`, `README.md`, `.gitignore`,
+  `archivo-test.rs`, `archivo_config.json`, `mi-proyecto`, `src/main.rs`,
+  `~/Projects/lq-terminal`, `configuración.json`, `archive.tar.gz`, `中文.txt`,
+  `usuario@host`, `clave=valor`, `..`, con iconos `U+E5FF`, `U+F48A`, `U+E68B`,
+  `U+F02D`, `U+E0FF` y `U+F08DE`.
+- Doble clic excluye iconos y espacios exteriores; selección manual de icono +
+  nombre conserva el icono; multilínea conserva `\n`; salida ANSI coloreada no
+  copia ESC ni controles.
+
+### Limitaciones pendientes
+
+- La validación visual/manual final con `ls` en el escritorio real queda para
+  el usuario; no se modificó su alias de Fish ni eza.
+- No se probó Xorg real ni otro compositor; Windows/macOS no se tocaron.
+
+### Corrección posterior tras validación manual (mismo alcance Fase 2.4)
+
+Reproducción exacta con el alias real de Fish (`eza --icons=always
+--group-directories-first -1 .`): la línea de la carpeta `tools` son los bytes
+`ee 97 bf 20 74 6f 6f 6c 73`, es decir `U+E5FF` + espacio + `tools`. Al pegar en
+`cd ...` aparecía `cd  tools`.
+
+Causa raíz de la corrección incompleta anterior: la limpieza solo se aplicaba
+al resultado de `palabra_en` (doble clic). El arrastre y la publicación de
+PRIMARY seguían usando `texto()` crudo, por lo que seleccionar la entrada
+completa copiaba ` tools`. Ahora:
+
+- `seleccion::limpiar_para_copiar` / `texto_inteligente` eliminan por línea
+  iconos decorativos iniciales y sus espacios de separación, conservan espacios
+  internos, Unicode y espacios sin icono inicial, y recortan indicadores de
+  clasificación finales solo en entradas que empezaron con icono.
+- `App::copiar` (`Ctrl+Shift+C`) y `App::publicar_primaria` (PRIMARY / botón
+  central) usan la copia inteligente; tanto arrastre como doble clic pasan por
+  la misma limpieza.
+- El menú contextual tiene una tercera opción explícita **«Copiar literal»**
+  que copia el texto crudo con iconos/espacios mediante `seleccion::texto`.
+- `Architecture`/`TESTING`/`DECISIONS` actualizados; nuevas pruebas:
+  `ejemplo_real_eza_carpeta_al_copiar_inteligente`,
+  `arrastre_y_doble_clic_comparten_limpieza_y_literal_se_conserva` y
+  `menu_contextual_tiene_copiar_literal`.
+- Verificación final: 27 + 89 = **116 pruebas superadas**, 0 fallidas.
+- Sin cambios en Fish, eza, zoxide ni Hyprland; sin iniciar Fase 3.
